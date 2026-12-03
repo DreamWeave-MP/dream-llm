@@ -242,6 +242,31 @@ suite.describe('a model on a GPU', function()
     fs.remove(path)
   end)
 
+  suite.it('loads many files at once, and refuses one that changes', function()
+    local path = written 'llama'
+    local opened = assert(llm.open(path))
+    local all: { llm.Loaded } = {}
+    for index = 1, 12 do
+      all[index] = assert(llm.load(engine, opened, {}))
+    end
+
+    for _, loaded in all do
+      loaded.loading:wait()
+      expect(loaded.loading:loaded()).toBe(loaded.loading.bytes)
+      expect(loaded.loading:poll()).toBe(true)
+    end
+
+    -- `loaded` alone goes on to the end.
+    local alone = assert(llm.load(engine, opened, {}))
+    while alone.loading:loaded() < alone.loading.bytes do
+    end
+
+    local small = assert(llm.load(engine, opened, {}))
+    fs.writeFile(path, 'another file')
+    expect(function() small.loading:wait() end).toThrow()
+    fs.remove(path)
+  end)
+
   suite.it('refuses a model it can\'t build', function()
     local path = written 'gemma'
     local made, problem = llm.open(path)

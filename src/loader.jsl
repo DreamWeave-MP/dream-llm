@@ -3,6 +3,7 @@
 -- buffer as it is, on the device's loading thread, and a tensor is a range of one. A vector is bound
 -- whole, so it is loaded by itself to where a binding may start. No weight is ever in Luau.
 local file = require './file'
+local fs = require '@dream/fs'
 local tensor = require '@jess/tensor'
 
 --- Tensors being loaded. They may be named in a graph at once, and used once `poll` says they are
@@ -11,15 +12,27 @@ export type Loading = {
   tensors: { [string]: tensor.Tensor },
   --- The bytes of all of them, and of those that are there.
   bytes: number,
+  --- Each of these moves the loading on, and raises an error if the file can't be read or changes.
   loaded: (self: Loading) -> number,
   poll: (self: Loading) -> boolean,
   wait: (self: Loading) -> (),
 }
 
---- The loads the device is asked for at once: it runs one after another, and refuses past 64.
+--- The loads the device is asked for at once, if it has room: it runs one after another, and each
+--- holds the file open.
 local Waiting = 16
 
 type Part = { target: GpuBuffer, at: number, from: number, size: number }
+
+--- What says that a file is the one it was.
+local function stampOf(path: string): (string?, string?)
+  local found, problem = fs.stat(path)
+  if not found then
+    return nil, problem
+  end
+
+  return `{found.size} {found.modifiedSeconds} {found.modifiedNanoseconds}`, nil
+end
 
 local loader = {}
 
@@ -38,6 +51,11 @@ function loader.load(
   block: number?
 ): (Loading?, string?)
   local device = engine.device
+  local stamp, unread = stampOf(path)
+  if not stamp then
+    return nil, unread
+  end
+
   local most = math.min(block or Block, device.limits.bufferSize)
   local arena = engine:arena(2 ^ 20)
   local tensors: { [string]: tensor.Tensor } = {}
@@ -100,10 +118,15 @@ function loader.load(
       table.remove(going, 1)
     end
 
-    while #going < Waiting and started < #parts do
+    local room = math.min(Waiting - #going, device.room.loads, #parts - started)
+    for _ = 1, room do
       local part = parts[started + 1]
       table.insert(going, part.target:writeFile(part.at, path, part.from, part.size))
       started += 1
+    end
+
+    if room > 0 and stampOf(path) ~= stamp then
+      error(`@dream-llm: {path} changed while it was loading`)
     end
   end
 
@@ -112,6 +135,7 @@ function loader.load(
     tensors = tensors,
     bytes = total,
     loaded = function(_)
+      advance()
       local sum = finished
       for _, load in going do
         sum += load.loaded
@@ -121,12 +145,16 @@ function loader.load(
     end,
     poll = function(_)
       advance()
-      return #going == 0
+      return started == #parts and #going == 0
     end,
     wait = function(_)
       advance()
-      while going[1] do
-        going[1]:wait()
+      while started < #parts or going[1] do
+        -- With none of its own going, it waits for room among the device's others.
+        if going[1] then
+          going[1]:wait()
+        end
+
         advance()
       end
     end,
