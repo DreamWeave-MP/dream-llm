@@ -1,0 +1,88 @@
+--!strict
+-- What a file may say of its model, and a load whose file changes under it, with no GPU.
+local file = require '../src/file'
+local loader = require '../src/loader'
+local model = require '../src/model'
+local fs = require '@dream/fs'
+local tensor = require '@jess/tensor'
+local test = require '@jess/test'
+
+local suite, expect = test.new(), test.expect
+
+local function given(key: string?, value: file.Value?, extra: string?): file.File
+  local embedding: file.Entry =
+    { name = 'token_embd.weight', format = 'f32', shape = { 8, 32 }, offset = 0, bytes = 1024 }
+  local named: { [string]: file.Entry } = { [embedding.name] = embedding }
+  if extra then
+    named[extra] = { name = extra, format = 'f32', shape = { 32 }, offset = 1024, bytes = 128 }
+  end
+
+  local metadata: { [string]: file.Value } = {
+    ['general.architecture'] = 'llama',
+    ['llama.block_count'] = 1,
+    ['llama.embedding_length'] = 32,
+    ['llama.feed_forward_length'] = 64,
+    ['llama.attention.head_count'] = 4,
+    ['llama.attention.layer_norm_rms_epsilon'] = 1e-5,
+    ['llama.context_length'] = 32,
+  }
+
+  if key and value ~= nil then
+    metadata[key] = value
+  end
+
+  return { format = 'gguf', entries = { embedding }, named = named, metadata = metadata }
+end
+
+suite.describe('a model', function()
+  suite.it('is read where it has nothing that isn\'t built', function()
+    expect((model.config(given())) ~= nil).toBe(true)
+    expect((model.config(given('llama.rope.scaling.factor', 1))) ~= nil).toBe(true)
+    expect((model.config(given('llama.rope.scaling.type', 'none'))) ~= nil).toBe(true)
+  end)
+
+  suite.it('is refused with scaled positions, however the file says it', function()
+    for _, key in { 'llama.rope.scaling.factor', 'llama.rope.scale_linear' } do
+      local made, why = model.config(given(key, 4))
+      expect(made).toBe(nil)
+      expect(why).toBe('its rotary positions are scaled, which isn\'t built')
+    end
+  end)
+
+  suite.it('is refused with a bias, and with a vocabulary no model has', function()
+    local made, why = model.config(given(nil, nil, 'blk.0.attn_output.bias'))
+    expect(made).toBe(nil)
+    expect(why).toBe('it has blk.0.attn_output.bias: biases aren\'t built')
+    local large = given()
+    large.named['token_embd.weight'].shape[1] = 2 ^ 20 + 1
+    local _, many = model.config(large)
+    expect(string.match(many or '', '^its vocabulary is')).toBe('its vocabulary is')
+  end)
+
+  suite.it('is refused where its file changes while its last tensors load', function()
+    local path = `dream-llm-changes-{os.time()}-{math.random()}.bin`
+    local wrote, unwritten = fs.writeFile(path, string.rep('a', 1024))
+    assert(wrote, unwritten)
+    local done = false
+    local load = { loaded = 0, poll = function(_: unknown): boolean return done end }
+    local target = { size = 1024, writeFile = function(): unknown return load end }
+    local device = {
+      limits = { bufferSize = 2 ^ 28 },
+      room = { loads = 64 },
+      buffer = function(): unknown return target end,
+    }
+
+    local engine = { device = device, arena = function(): unknown return {} end }
+    local entry: file.Entry = { name = 'm', format = 'f32', shape = { 16, 16 }, offset = 0, bytes = 1024 }
+    local loading = assert((loader.load((engine :: unknown) :: tensor.Engine, path, { entry })))
+    expect(loading:poll()).toBe(false)
+    wrote, unwritten = fs.writeFile(path, string.rep('b', 2048))
+    assert(wrote, unwritten)
+    done = true
+    expect(function() loading:poll() end).toThrow 'changed while it was loading'
+    expect(function() loading:poll() end).toThrow 'changed while it was loading'
+    fs.remove(path)
+  end)
+end)
+
+return suite

@@ -34,10 +34,11 @@ An application calls `poll` once a frame, and never `wait`.
 |---|---|
 | Files | GGUF 2 and 3; safetensors headers |
 | Tensors | f32, f16, q8_0, q4_0, q4_K, q6_K |
-| Architectures | `llama`, `smollm3`, without scaled rotary positions |
+| Architectures | `llama`, `smollm3`, without scaled rotary positions or biases |
 | Tokenizers | `gpt2` with the `llama-bpe`, `llama3`, `llama-v3`, or `smaug-bpe` splits |
 
-Anything else is refused by name when the file is opened. `llm.open` reads GGUF, since a safetensors
+Anything else is refused by name when the file is opened; a tensor that is missing or of another shape,
+when a session is made. `llm.open` reads GGUF, since a safetensors
 file carries no tokenizer; `llm.read` reads either's tensors.
 
 ## Bounds

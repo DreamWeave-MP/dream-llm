@@ -24,17 +24,17 @@ local Waiting = 16
 
 type Part = { target: GpuBuffer, at: number, from: number, size: number }
 
+local loader = {}
+
 --- What says that a file is the one it was.
-local function stampOf(path: string): (string?, string?)
+function loader.stamp(path: string): (string?, string?)
   local found, problem = fs.stat(path)
   if not found then
-    return nil, problem
+    return nil, problem or `there is no file {path}`
   end
 
   return `{found.size} {found.modifiedSeconds} {found.modifiedNanoseconds}`, nil
 end
-
-local loader = {}
 
 --- The most one buffer holds, unless a tensor is larger.
 local Block = 256 * 2 ^ 20
@@ -43,17 +43,24 @@ local Block = 256 * 2 ^ 20
 --- in a word.
 local Step = 4
 
---- Starts loading the entries of the file at `path`.
+--- Starts loading the entries of the file at `path`, which had `stamp` when they were read of it, or
+--- has the one it has now.
 function loader.load(
   engine: tensor.Engine,
   path: string,
   entries: { file.Entry },
-  block: number?
+  block: number?,
+  stamp: string?
 ): (Loading?, string?)
   local device = engine.device
-  local stamp, unread = stampOf(path)
-  if not stamp then
+  local present, unread = loader.stamp(path)
+  if not present then
     return nil, unread
+  end
+
+  local known = stamp or present
+  if present ~= known then
+    return nil, `{path} changed since it was opened`
   end
 
   local most = math.min(block or Block, device.limits.bufferSize)
@@ -110,9 +117,14 @@ function loader.load(
 
   local going: { GpuLoad } = {}
   local started, finished = 0, 0
+  local done = false
 
   --- Drops the loads that are done and starts as many more.
   local function advance()
+    if done then
+      return
+    end
+
     while going[1] and going[1]:poll() do
       finished += parts[started - #going + 1].size
       table.remove(going, 1)
@@ -125,9 +137,12 @@ function loader.load(
       started += 1
     end
 
-    if room > 0 and stampOf(path) ~= stamp then
+    local ended = started == #parts and #going == 0
+    if (room > 0 or ended) and loader.stamp(path) ~= known then
       error(`@dream-llm: {path} changed while it was loading`)
     end
+
+    done = ended
   end
 
   advance()
@@ -145,11 +160,11 @@ function loader.load(
     end,
     poll = function(_)
       advance()
-      return started == #parts and #going == 0
+      return done
     end,
     wait = function(_)
       advance()
-      while started < #parts or going[1] do
+      while not done do
         -- With none of its own going, it waits for room among the device's others.
         if going[1] then
           going[1]:wait()

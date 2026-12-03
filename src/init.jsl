@@ -27,7 +27,14 @@ export type Request = makeSession.Request
 export type Reason = makeSession.Reason
 
 --- A model file opened: what is in it, and nothing on the GPU yet.
-export type Opened = { path: string, file: File, config: Config, tokenizer: Tokenizer }
+export type Opened = {
+  path: string,
+  --- What says that the file is the one that was read.
+  stamp: string,
+  file: File,
+  config: Config,
+  tokenizer: Tokenizer,
+}
 
 --- A model on the GPU once its loading is done.
 export type Loaded = { loading: Loading, session: () -> (Session?, string?) }
@@ -48,6 +55,11 @@ end
 --- Opens the GGUF model at `path`: the file, the model, and the tokenizer it has, or nil and what it
 --- doesn't.
 function dreamLlm.open(path: string): (Opened?, string?)
+  local stamp, missing = loader.stamp(path)
+  if not stamp then
+    return nil, missing
+  end
+
   local from, problem = source.file(path)
   if not from then
     return nil, problem
@@ -72,13 +84,13 @@ function dreamLlm.open(path: string): (Opened?, string?)
     return nil, `{path}: the tokenizer has {words.size} tokens, and the model rows for {config.vocabulary}`
   end
 
-  return { path = path, file = found, config = config, tokenizer = words }, nil
+  return { path = path, stamp = stamp, file = found, config = config, tokenizer = words }, nil
 end
 
 --- Starts loading an opened model, and gives what makes a session of it once it is there. Each
 --- session is a cache of its own over the same weights.
 function dreamLlm.load(engine: tensor.Engine, opened: Opened, options: Options?): (Loaded?, string?)
-  local loading, problem = loader.load(engine, opened.path, opened.file.entries)
+  local loading, problem = loader.load(engine, opened.path, opened.file.entries, nil, opened.stamp)
   if not loading then
     return nil, problem
   end

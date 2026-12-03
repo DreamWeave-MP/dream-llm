@@ -261,9 +261,10 @@ suite.describe('a model on a GPU', function()
     while alone.loading:loaded() < alone.loading.bytes do
     end
 
-    local small = assert(llm.load(engine, opened, {}))
     fs.writeFile(path, 'another file')
-    expect(function() small.loading:wait() end).toThrow()
+    local none, why = llm.load(engine, opened, {})
+    expect(none).toBe(nil)
+    expect(why).toBe(`{path} changed since it was opened`)
     fs.remove(path)
   end)
 

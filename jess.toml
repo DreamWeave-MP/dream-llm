@@ -9,6 +9,7 @@ tests = [
   "tests/gguf.jsl",
   "tests/safetensors.jsl",
   "tests/tokenizer.jsl",
+  "tests/model.jsl",
   "tests/session.jsl",
   "tests/gpu.jsl",
   "tests/style.jsl",

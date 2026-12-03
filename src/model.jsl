@@ -49,6 +49,7 @@ local Most: { [string]: number } = {
   keyHeads = 1024,
   dimensions = 4096,
   context = 2 ^ 24,
+  vocabulary = 2 ^ 20,
 }
 
 --- The most candidates a run gives.
@@ -127,8 +128,25 @@ function model.config(given: file.File): (Config?, string?)
   end
 
   local scaling = metadata[`{architecture}.rope.scaling.type`]
-  if (scaling ~= nil and scaling ~= 'none') or given.named['rope_freqs.weight'] then
+  local factor = metadata[`{architecture}.rope.scaling.factor`]
+  if factor == nil then
+    factor = metadata[`{architecture}.rope.scale_linear`]
+  end
+
+  -- A factor without a type scales too, unless it is 1; llama.cpp takes 0 for none.
+  local scaled = scaling ~= nil and scaling ~= 'none'
+  if scaling == nil and factor ~= nil then
+    scaled = factor ~= 1 and factor ~= 0
+  end
+
+  if scaled or given.named['rope_freqs.weight'] then
     return nil, 'its rotary positions are scaled, which isn\'t built'
+  end
+
+  for name in given.named do
+    if string.sub(name, -5) == '.bias' then
+      return nil, `it has {name}: biases aren't built`
+    end
   end
 
   return config, nil
