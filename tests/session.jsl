@@ -1,6 +1,8 @@
 --!strict
--- The sampler, which needs no GPU.
+-- The sampler, and the session over a model of no GPU.
 local makeSampler = require '../src/sampler'
+local makeSession = require '../src/session'
+local tensor = require '@jess/tensor'
 local test = require '@jess/test'
 
 local suite, expect = test.new(), test.expect
@@ -68,9 +70,114 @@ suite.describe('sampler', function()
     expect(sampler:pick(below, { [4] = true })).toBe(5)
   end)
 
+  suite.it('takes the likeliest where a score is infinite', function()
+    for _, scored in { { { 7, math.huge }, { 3, 1 }, { 4, 0 } }, { { 7, -math.huge }, { 8, -math.huge } } } do
+      for seed = 1, 20 do
+        local sampler = makeSampler { temperature = 1, seed = seed, repetition = 1.5 }
+        expect(sampler:pick(candidates(scored), {})).toBe(7)
+      end
+    end
+  end)
+
   suite.it('refuses options that mean nothing', function()
+    expect(function() makeSampler { repetition = math.huge } end).toThrow 'a temperature is at least 0'
     expect(function() makeSampler { temperature = -1 } end).toThrow 'a temperature is at least 0'
     expect(function() makeSampler { topP = 0 } end).toThrow 'a temperature is at least 0'
+  end)
+end)
+
+--- A model of no GPU, whose every run gives `best`, and which may be told to fail.
+local function stub(best: buffer): (tensor.Model, { failing: boolean, runs: { { number } } })
+  local told = { failing = false, runs = {} :: { { number } } }
+  local read = { poll = function(_: unknown): buffer return best end }
+  local model = {
+    start = function(_: unknown, ids: { number }): boolean
+      if told.failing or #ids == 0 then
+        error 'the run failed'
+      end
+
+      table.insert(told.runs, ids)
+      return true
+    end,
+    readLater = function(_: unknown): unknown return read end,
+  }
+
+  return (model :: unknown) :: tensor.Model, told
+end
+
+suite.describe('session', function()
+  suite.it('ends a generation whose scores are not numbers', function()
+    local session = makeSession((stub(candidates { { 0xffffffff, -1e38 } })), 4, 16)
+    local ended: string?
+    local generation = assert(session:generate {
+      ids = { 1 },
+      done = function(reason) ended = reason end,
+    })
+
+    while generation:poll() do
+    end
+
+    expect(generation.reason).toBe 'failed'
+    expect(ended).toBe 'failed'
+    expect((session:generate { ids = { 2 } }) ~= nil).toBe(true)
+  end)
+
+  suite.it('ends a generation whose run fails, and holds nothing of it', function()
+    local model, told = stub(Some)
+    local session = makeSession(model, 4, 16)
+    local generation = assert(session:generate { ids = { 1, 2 } })
+    told.failing = true
+    expect(function() generation:poll() end).toThrow 'the run failed'
+    expect(generation.reason).toBe 'failed'
+    expect(generation:poll()).toBe(false)
+    expect(#session.held).toBe(0)
+    told.failing = false
+    local again = assert(session:generate { ids = { 3 }, most = 1 })
+    while again:poll() do
+    end
+
+    expect(again.ids).toEqual { 7 }
+    expect(session.held).toEqual { 3 }
+  end)
+
+  suite.it('gives as many as were asked for, and none for 0', function()
+    for most = 0, 3 do
+      local session = makeSession((stub(Some)), 4, 16)
+      local generation = assert(session:generate { ids = { 1, 2 }, most = most })
+      while generation:poll() do
+      end
+
+      expect(#generation.ids).toBe(most)
+      expect(generation.reason).toBe 'length'
+      expect(#session.held).toBe(2 + math.max(most - 1, 0))
+    end
+  end)
+
+  suite.it('goes on after a callback throws', function()
+    local model, told = stub(Some)
+    local session = makeSession(model, 4, 16)
+    local throwing = true
+    local generation = assert(session:generate {
+      ids = { 1 },
+      most = 2,
+      token = function()
+        if throwing then
+          throwing = false
+          error 'the callback failed'
+        end
+      end,
+    })
+
+    expect(function()
+      while generation:poll() do
+      end
+    end).toThrow 'the callback failed'
+
+    while generation:poll() do
+    end
+
+    expect(generation.ids).toEqual { 7, 7 }
+    expect(told.runs).toEqual { { 1 }, { 7 } }
   end)
 end)
 

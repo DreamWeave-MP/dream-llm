@@ -43,8 +43,9 @@ local function sampler(options: Options?): Sampler
   local given: Options = options or {}
   local temperature, topP = given.temperature or 0, given.topP or 1
   local repetition, topK = given.repetition or 1, given.topK or math.huge
-  if not (temperature >= 0) or not (topP > 0) or not (repetition > 0) or not (topK >= 1) then
-    error('@dream-llm: a temperature is at least 0, top-k at least 1, and the others above 0')
+  local penalty = repetition > 0 and repetition < math.huge
+  if not (temperature >= 0) or not (topP > 0) or not penalty or not (topK >= 1) then
+    error('@dream-llm: a temperature is at least 0, top-k at least 1, and the others above 0 and finite')
   end
 
   local nextNumber = random(given.seed or 0)
@@ -58,7 +59,7 @@ local function sampler(options: Options?): Sampler
         end
 
         local score = buffer.readf32(candidates, at + 4)
-        if seen[id] then
+        if seen[id] and math.abs(score) < math.huge then
           score = if score > 0 then score / repetition else score * repetition
         end
 
@@ -79,7 +80,8 @@ local function sampler(options: Options?): Sampler
         error('@dream-llm: a run gave no candidates')
       end
 
-      if temperature == 0 then
+      -- How much likelier than another an infinite score is has no number.
+      if temperature == 0 or math.abs(first.score) == math.huge then
         return first.id
       end
 
