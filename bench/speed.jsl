@@ -1,0 +1,77 @@
+--!strict
+-- Prompt and decode speed, and the time to the first token.
+--
+-- Run: jess run --capability filesystem.read bench/speed.jsl MODEL.gguf [POSITIONS]
+--
+-- It can't see time before a pass starts, how hot the GPU is, or who else is using it.
+local llm = require '../src'
+local tensor = require '@jess/tensor'
+
+local Prompt, Decode, Repeats = 512, 64, 3
+local path, run = ...
+local positions = tonumber(run) or 32
+
+local function median(list: { number }): number
+  table.sort(list)
+  return list[#list // 2 + 1]
+end
+
+local device = jess.gpu.device { power = 'high' }
+print(`adapter: {device.name} ({device.backend})`)
+local engine = tensor.engine(device)
+local clock = os.clock()
+local found, problem = llm.open(path)
+local opened = assert(found, problem)
+local made, wrong = llm.load(engine, opened, { capacity = 1024, positions = positions })
+local loaded = assert(made, wrong)
+loaded.loading:wait()
+print(string.format('load: %.2f s', os.clock() - clock))
+clock = os.clock()
+local started, missing = loaded.session()
+local model = assert(started, missing).model
+print(string.format('graph and pipelines: %.2f s', os.clock() - clock))
+
+local ids: { number } = {}
+for index = 1, Prompt do
+  ids[index] = index * 7919 % 100000 + 300
+end
+
+local prompts: { number }, firsts: { number }, steps: { number } = {}, {}, {}
+
+for repeated = 0, Repeats do
+  clock = os.clock()
+  local position = 0
+  while position < Prompt do
+    local count = math.min(positions, Prompt - position)
+    model:run(table.move(ids, position + 1, position + count, 1, {}), position)
+    position += count
+    -- Nothing is queued past one run: what is timed is work done, not work handed over.
+    model:read 'best'
+  end
+
+  local took = os.clock() - clock
+  clock = os.clock()
+  model:run({ ids[1] }, 0)
+  model:read 'best'
+  local first = os.clock() - clock
+  if repeated > 0 then
+    table.insert(prompts, took)
+    table.insert(firsts, first)
+  end
+
+  for step = 1, Decode do
+    clock = os.clock()
+    model:run({ ids[step] }, Prompt + step)
+    model:read 'best'
+    if repeated > 0 then
+      table.insert(steps, os.clock() - clock)
+    end
+  end
+
+end
+
+local total = median(prompts)
+print(string.format('prompt: %d ids in %.3f s, %.1f a second, %d a run', Prompt, total, Prompt / total, positions))
+print(string.format('first token after one id: %.1f ms', median(firsts) * 1000))
+print(string.format('decode: %.1f ms each, %.1f a second', median(steps) * 1000, 1 / median(steps)))
+print(string.format('memory: %d bytes of buffers', device.memory.buffers))
