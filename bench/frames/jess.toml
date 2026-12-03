@@ -1,0 +1,20 @@
+manifest_version = 1
+
+# A window that draws a steady scene while a model decodes beside it, and what its frames took.
+
+[package]
+id = "org.dreamweave.dream-llm.frames"
+version = "0.1.0"
+jess_api = "1"
+include = ["src"]
+
+[dependencies]
+"org.dreamweave.dream-llm" = "0.1"
+
+[managed.frames]
+module = "src/frames.jsl"
+
+[targets.frames]
+kind = "application"
+entry = "src/main.jsl"
+capabilities = ["gpu.device", "gpu.window", "filesystem.read"]

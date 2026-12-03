@@ -1,0 +1,11 @@
+--!strict
+-- What the run was asked for, as the entry read it. A module's table can't change, so it is held
+-- behind it.
+export type Settings = { path: string, tokens: number, cancel: number, slices: number, power: 'low' | 'high' }
+
+local held: Settings?
+
+return {
+  set = function(given: Settings) held = given end,
+  get = function(): Settings return assert(held) end,
+}

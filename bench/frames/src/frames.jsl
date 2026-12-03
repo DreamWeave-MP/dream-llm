@@ -1,0 +1,19 @@
+--!strict
+-- The managed module. The arguments come with the entry, which runs after this is loaded, so what
+-- they decide is made in the first frame.
+local makeScene = require './scene'
+local settings = require './settings'
+
+local update: ((deltaSeconds: number) -> ())?
+
+return {
+  on = {
+    host = {
+      update = function(deltaSeconds: number)
+        local made = update or makeScene(settings.get())
+        update = made
+        made(deltaSeconds)
+      end,
+    },
+  },
+}

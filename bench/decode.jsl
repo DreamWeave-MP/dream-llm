@@ -1,0 +1,24 @@
+--!strict
+-- Greedy decoding of a prompt on the GPU: prints the ids, the prompt's and then the new ones.
+--
+-- Run: jess run --capability filesystem.read bench/decode.jsl MODEL.gguf COUNT PROMPT
+local llm = require '../src'
+local tensor = require '@jess/tensor'
+
+local path, count, prompt = ...
+local device = jess.gpu.device { power = 'high' }
+local engine = tensor.engine(device)
+local found, problem = llm.open(path)
+local opened = assert(found, problem)
+local made, wrong = llm.load(engine, opened, { capacity = 512 })
+local loaded = assert(made, wrong)
+loaded.loading:wait()
+local started, missing = loaded.session()
+local session = assert(started, missing)
+local ids = opened.tokenizer:encode(prompt)
+local first, refused = session:generate { ids = ids, most = assert(tonumber(count)) }
+local generation = assert(first, refused)
+while generation:poll() do
+end
+
+print(table.concat(ids, ' ') .. ' ' .. table.concat(generation.ids, ' '))

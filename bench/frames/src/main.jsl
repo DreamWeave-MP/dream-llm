@@ -1,0 +1,11 @@
+--!strict
+local settings = require './settings'
+
+local path, tokens, cancel, power, slices = ...
+settings.set {
+  path = path,
+  tokens = tonumber(tokens) or 64,
+  cancel = tonumber(cancel) or 0,
+  slices = tonumber(slices) or 1,
+  power = if power == 'low' then 'low' else 'high',
+}

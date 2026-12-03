@@ -1,0 +1,333 @@
+--!strict
+--!native
+-- The whole model in plain arithmetic, for the GPU to be right against: every weight dequantized
+-- exactly as its format says, then doubles, with nothing shared with the kernels but the file.
+--
+-- Run: jess run --capability filesystem.read --capability filesystem.write bench/reference.jsl \
+--   MODEL.gguf OUTPUT IDS...
+--
+-- It writes OUTPUT: for each position, the logits as floats, and then how far each position's
+-- logits may be off, a float a position. That tolerance comes from the kernels' bounds and not from
+-- what a GPU gave. Beside the ids it runs them again with every operation's result moved by a random
+-- part of what rounding may move it: Unit for one operation, and for a sum of n about √n times that
+-- times the size of its products, since roundings of n terms don't all go one way. The tolerance of a
+-- position is 4 times the farthest a logit of the second run is from the first's.
+local fs = require '@dream/fs'
+local gguf = require '../src/gguf'
+local model = require '../src/model'
+local source = require '../src/source'
+
+local Unit = 2 ^ -23
+local Margin = 4
+local Slab = 16 * 2 ^ 20
+
+local arguments = { ... }
+local path, outputPath = arguments[1], arguments[2]
+local ids: { number } = {}
+for index = 3, #arguments do
+  table.insert(ids, assert(tonumber(arguments[index])))
+end
+
+local from, missing = source.file(path)
+local opened = assert(from, missing)
+local read, wrong = gguf.read(opened)
+local file = assert(read, wrong)
+local found, unknown = model.config(file)
+local config = assert(found, unknown)
+
+-- Rows 0 to #ids - 1 are the model's, and as many again are moved.
+local Count = #ids
+local Rows = Count * 2
+
+math.randomseed(90)
+
+--- A number from -1 to 1.
+local function some(): number return math.random() * 2 - 1 end
+
+local function half(bytes: buffer, offset: number): number
+  local bits = buffer.readu16(bytes, offset)
+  local exponent, mantissa = bits // 1024 % 32, bits % 1024
+  local value = if exponent == 0 then mantissa * 2 ^ -24 else (1024 + mantissa) * 2 ^ (exponent - 25)
+  return if bits >= 0x8000 then -value else value
+end
+
+type Decode = (bytes: buffer, offset: number, columns: number, into: buffer) -> ()
+
+local Decoders: { [string]: Decode } = {
+  f32 = function(bytes, offset, columns, into)
+    for column = 0, columns - 1 do
+      buffer.writef64(into, column * 8, buffer.readf32(bytes, offset + column * 4))
+    end
+  end,
+  q4_K = function(bytes, offset, columns, into)
+    for block = 0, columns // 256 - 1 do
+      local base = offset + block * 144
+      local scale, least = half(bytes, base), half(bytes, base + 2)
+      for group = 0, 7 do
+        local scaleBits, leastBits: number
+        if group < 4 then
+          scaleBits = buffer.readu8(bytes, base + 4 + group) % 64
+          leastBits = buffer.readu8(bytes, base + 8 + group) % 64
+        else
+          local low = buffer.readu8(bytes, base + 8 + group)
+          scaleBits = low % 16 + buffer.readu8(bytes, base + group) // 64 * 16
+          leastBits = low // 16 + buffer.readu8(bytes, base + 4 + group) // 64 * 16
+        end
+
+        local by, less = scale * scaleBits, least * leastBits
+        local first = base + 16 + group // 2 * 32
+        local place = (block * 256 + group * 32) * 8
+        for index = 0, 31 do
+          local byte = buffer.readu8(bytes, first + index)
+          local digit = if group % 2 == 0 then byte % 16 else byte // 16
+          buffer.writef64(into, place + index * 8, by * digit - less)
+        end
+      end
+    end
+  end,
+  q6_K = function(bytes, offset, columns, into)
+    for block = 0, columns // 256 - 1 do
+      local base = offset + block * 210
+      local scale = half(bytes, base + 208)
+      for index = 0, 255 do
+        local part, quarter, at = index // 128, index % 128 // 32, index % 32
+        local byte = buffer.readu8(bytes, base + part * 64 + quarter % 2 * 32 + at)
+        local low = if quarter >= 2 then byte // 16 else byte % 16
+        local high = buffer.readu8(bytes, base + 128 + part * 32 + at) // 4 ^ quarter % 4
+        local by = scale * buffer.readi8(bytes, base + 192 + index // 16)
+        buffer.writef64(into, (block * 256 + index) * 8, by * (low + high * 16 - 32))
+      end
+    end
+  end,
+}
+
+local function entry(name: string) return assert(file.named[`{name}.weight`], name) end
+
+local function vector(name: string): { number }
+  local given = entry(name)
+  local bytes = assert(opened.read(given.offset, given.bytes))
+  local values: { number } = {}
+  for index = 1, given.shape[1] do
+    values[index] = buffer.readf32(bytes, (index - 1) * 4)
+  end
+
+  return values
+end
+
+--- A matrix times every row of `input`, which are doubles.
+local function multiply(name: string, input: buffer): buffer
+  local given = entry(name)
+  local rows, columns = given.shape[1], given.shape[2]
+  local stride = given.bytes // rows
+  local decode = assert(Decoders[given.format], given.format)
+  local output = buffer.create(Rows * rows * 8)
+  local weights = buffer.create(columns * 8)
+  local spread = math.sqrt(columns + 8) * Unit
+  local row = 0
+  while row < rows do
+    local count = math.min(rows - row, Slab // stride)
+    local bytes = assert(opened.read(given.offset + row * stride, count * stride))
+    for index = 0, count - 1 do
+      decode(bytes, index * stride, columns, weights)
+      for position = 0, Count - 1 do
+        local sum = 0
+        local first = position * columns * 8
+        for place = 0, (columns - 1) * 8, 8 do
+          sum += buffer.readf64(weights, place) * buffer.readf64(input, first + place)
+        end
+
+        buffer.writef64(output, (position * rows + row + index) * 8, sum)
+      end
+
+      for position = Count, Rows - 1 do
+        local sum, size = 0, 0
+        local first = position * columns * 8
+        for place = 0, (columns - 1) * 8, 8 do
+          local product = buffer.readf64(weights, place) * buffer.readf64(input, first + place)
+          sum += product
+          size += math.abs(product)
+        end
+
+        buffer.writef64(output, (position * rows + row + index) * 8, sum + some() * spread * size)
+      end
+    end
+
+    row += count
+  end
+
+  return output
+end
+
+--- Every element of a row made by `body`, moved by a part of `relative` of itself in a moved row.
+local function each(columns: number, relative: number, body: (place: number) -> number): buffer
+  local output = buffer.create(Rows * columns * 8)
+  for index = 0, Rows * columns - 1 do
+    local value = body(index * 8)
+    if index >= Count * columns then
+      value *= 1 + some() * relative
+    end
+
+    buffer.writef64(output, index * 8, value)
+  end
+
+  return output
+end
+
+local function norm(input: buffer, columns: number, weight: { number }): buffer
+  local roots: { number } = {}
+  for position = 0, Rows - 1 do
+    local sum = 0
+    for column = 0, columns - 1 do
+      sum += buffer.readf64(input, (position * columns + column) * 8) ^ 2
+    end
+
+    roots[position + 1] = math.sqrt(sum / columns + config.epsilon)
+  end
+
+  return each(columns, math.sqrt(columns + 16) * Unit, function(place)
+    local index = place // 8
+    local root = roots[index // columns + 1]
+    return buffer.readf64(input, place) / root * weight[index % columns + 1]
+  end)
+end
+
+local function add(left: buffer, right: buffer, columns: number): buffer
+  return each(columns, Unit, function(place)
+    return buffer.readf64(left, place) + buffer.readf64(right, place)
+  end)
+end
+
+local function turn(input: buffer, heads: number): buffer
+  local dimensions = config.dimensions
+  local columns = heads * dimensions
+  return each(columns, 4 * Unit, function(place)
+    local index = place // 8
+    local position = index // columns % Count
+    local column = index % dimensions
+    local angle = position / config.base ^ (column // 2 * 2 / dimensions)
+    local value = buffer.readf64(input, place)
+    if column % 2 == 0 then
+      return value * math.cos(angle) - buffer.readf64(input, place + 8) * math.sin(angle)
+    end
+
+    return buffer.readf64(input, place - 8) * math.sin(angle) + value * math.cos(angle)
+  end)
+end
+
+local function attend(query: buffer, key: buffer, value: buffer): buffer
+  local heads, dimensions = config.heads, config.dimensions
+  local columns, shared = heads * dimensions, config.keyHeads * dimensions
+  local sharing = heads // config.keyHeads
+  local output = buffer.create(Rows * columns * 8)
+  local scores: { number }, sizes: { number } = {}, {}
+  for position = 0, Rows - 1 do
+    local moved = position >= Count
+    local first = if moved then Count else 0
+    for head = 0, heads - 1 do
+      local asked = (position * columns + head * dimensions) * 8
+      local known = head // sharing * dimensions
+      local most = -math.huge
+      for past = first, position do
+        local held = (past * shared + known) * 8
+        local sum, size = 0, 0
+        for place = 0, (dimensions - 1) * 8, 8 do
+          local product = buffer.readf64(query, asked + place) * buffer.readf64(key, held + place)
+          sum += product
+          size += math.abs(product)
+        end
+
+        if moved then
+          sum += some() * math.sqrt(dimensions + 8) * Unit * size
+        end
+
+        scores[past] = sum / math.sqrt(dimensions)
+        most = math.max(most, scores[past])
+      end
+
+      local total = 0
+      for past = first, position do
+        local below = scores[past] - most
+        local part = math.exp(below)
+        if moved then
+          part *= 1 + some() * (3 + 2 * math.abs(below)) * Unit
+        end
+
+        sizes[past] = part
+        total += part
+      end
+
+      for dimension = 0, dimensions - 1 do
+        local sum, size = 0, 0
+        for past = first, position do
+          local product = sizes[past] / total
+            * buffer.readf64(value, (past * shared + known + dimension) * 8)
+          sum += product
+          size += math.abs(product)
+        end
+
+        if moved then
+          sum += some() * math.sqrt(position - first + 9) * Unit * size
+        end
+
+        buffer.writef64(output, asked + dimension * 8, sum)
+      end
+    end
+  end
+
+  return output
+end
+
+local clock = os.clock()
+local width, hidden = config.width, config.hidden
+local state = buffer.create(Rows * width * 8)
+local embedding = entry 'token_embd'
+local stride = embedding.bytes // embedding.shape[1]
+local row = buffer.create(width * 8)
+for position = 0, Rows - 1 do
+  local id = ids[position % Count + 1]
+  local bytes = assert(opened.read(embedding.offset + id * stride, stride))
+  Decoders[embedding.format](bytes, 0, width, row)
+  buffer.copy(state, position * width * 8, row)
+end
+
+for layer = 0, config.layers - 1 do
+  local at = `blk.{layer}`
+  local normal = norm(state, width, vector(`{at}.attn_norm`))
+  local query: buffer = multiply(`{at}.attn_q`, normal)
+  local key: buffer = multiply(`{at}.attn_k`, normal)
+  local value = multiply(`{at}.attn_v`, normal)
+  local turned = config.unturned == 0 or (layer + 1) % config.unturned ~= 0
+  local asked = if turned then turn(query, config.heads) else query
+  local known = if turned then turn(key, config.keyHeads) else key
+  local mixed = multiply(`{at}.attn_output`, attend(asked, known, value))
+  state = add(state, mixed, width)
+  local inner = norm(state, width, vector(`{at}.ffn_norm`))
+  local gate, up = multiply(`{at}.ffn_gate`, inner), multiply(`{at}.ffn_up`, inner)
+  local product = each(hidden, 8 * Unit, function(place)
+    local given = buffer.readf64(gate, place)
+    return given / (1 + math.exp(-given)) * buffer.readf64(up, place)
+  end)
+
+  state = add(state, multiply(`{at}.ffn_down`, product), width)
+  print(`layer {layer}: {math.floor(os.clock() - clock)} s`)
+end
+
+local last = norm(state, width, vector 'output_norm')
+local head = if file.named['output.weight'] then 'output' else 'token_embd'
+local logits = multiply(head, last)
+local vocabulary = config.vocabulary
+local output = buffer.create(Count * vocabulary * 4 + Count * 4)
+for position = 0, Count - 1 do
+  local farthest = 0
+  for index = 0, vocabulary - 1 do
+    local value = buffer.readf64(logits, (position * vocabulary + index) * 8)
+    local moved = buffer.readf64(logits, ((position + Count) * vocabulary + index) * 8)
+    farthest = math.max(farthest, math.abs(moved - value))
+    buffer.writef32(output, (position * vocabulary + index) * 4, value)
+  end
+
+  buffer.writef32(output, Count * vocabulary * 4 + position * 4, farthest * Margin)
+end
+
+local wrote, problem = fs.writeFile(outputPath, output)
+assert(wrote, problem)

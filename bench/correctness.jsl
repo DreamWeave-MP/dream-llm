@@ -1,0 +1,85 @@
+--!strict
+-- The GPU's logits beside the reference's, at every position of a sequence of ids: read one at a
+-- time, and again in runs of many.
+--
+-- Run: jess run --capability filesystem.read bench/correctness.jsl MODEL.gguf REFERENCE PROMPT IDS...
+--
+-- REFERENCE is what reference.jsl wrote for the same ids, of which the first PROMPT are a prompt.
+-- Each position's logits are held to its tolerance; and each id after the prompt is held to being the
+-- reference's largest, which is what greedy decoding on it would have given.
+local llm = require '../src'
+local fs = require '@dream/fs'
+local tensor = require '@jess/tensor'
+
+local arguments = { ... }
+local path, referencePath = arguments[1], arguments[2]
+local prompt = assert(tonumber(arguments[3]))
+local ids: { number } = {}
+for index = 4, #arguments do
+  table.insert(ids, assert(tonumber(arguments[index])))
+end
+
+local read, unread = fs.readFile(referencePath)
+local reference = assert(read, unread)
+local device = jess.gpu.device { power = 'high' }
+local engine = tensor.engine(device)
+local found, problem = llm.open(path)
+local opened = assert(found, problem)
+local vocabulary = opened.config.vocabulary
+assert(buffer.len(reference) == #ids * (vocabulary + 1) * 4, 'the reference is of other ids')
+local made, wrong = llm.load(engine, opened, { capacity = 512, logits = true })
+local loaded = assert(made, wrong)
+loaded.loading:wait()
+local started, missing = loaded.session()
+local compiled = assert(started, missing).model
+print(`adapter: {device.name} ({device.backend})`)
+
+local failures = 0
+
+--- Compares the last position's logits, position `position` of the sequence.
+local function compare(name: string, position: number)
+  local logits = compiled:read 'logits'
+  local tolerance = buffer.readf32(reference, #ids * vocabulary * 4 + position * 4)
+  local farthest, likeliest, best, second = 0, 0, -math.huge, -math.huge
+  for index = 0, vocabulary - 1 do
+    local expected = buffer.readf32(reference, (position * vocabulary + index) * 4)
+    farthest = math.max(farthest, math.abs(buffer.readf32(logits, index * 4) - expected))
+    if expected > best then
+      likeliest, best, second = index, expected, best
+    elseif expected > second then
+      second = expected
+    end
+  end
+
+  local good = farthest <= tolerance
+  local chosen = ids[position + 2]
+  local greedy = 'prompt'
+  if position >= prompt - 1 and chosen then
+    greedy = if chosen == likeliest then 'same id' else `OTHER ID, {likeliest} for {chosen}`
+    good = good and chosen == likeliest
+  end
+
+  if not good then
+    failures += 1
+  end
+
+  local numbers = string.format('off %.6f of %.6f allowed, lead %.4f', farthest, tolerance, best - second)
+  print(`{name} {position}: {numbers}, {greedy}{if good then '' else ' FAILED'}`)
+end
+
+for position = 0, #ids - 1 do
+  compiled:run({ ids[position + 1] }, position)
+  compare('one at a time', position)
+end
+
+local position = 0
+while position < #ids do
+  local count = math.min(32, #ids - position)
+  compiled:run(table.move(ids, position + 1, position + count, 1, {}), position)
+  position += count
+  compare(`a run of {count}`, position - 1)
+end
+
+if failures > 0 then
+  error(`{failures} failed`)
+end

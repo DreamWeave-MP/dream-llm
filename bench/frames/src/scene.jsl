@@ -1,0 +1,200 @@
+--!strict
+-- Run: jess package run --trusted --target frames --package . bench/frames -- MODEL.gguf TOKENS CANCEL POWER SLICES
+--
+-- Measures 300 frames with nothing beside them, then the frames while a model decodes TOKENS, and
+-- cancels after CANCEL of them if that is above 0. The frame a token arrives in never waits for one.
+local application = require '@jess/application'
+local llm = require '@dream-llm'
+local render = require '@jess/render'
+local shader = require '@jess/shader'
+local settings = require './settings'
+local tensor = require '@jess/tensor'
+
+local Steady = 300
+
+local program = shader.program {
+  attributes = { position = shader.vec2 },
+  pass = { angle = shader.float },
+  vertex = function(input)
+    local corner, turn = input.attributes.position, input.pass.angle
+    local cosine, sine = shader.cos(turn), shader.sin(turn)
+    local across = corner.x * cosine - corner.y * sine
+    return { position = shader.vec4(across, corner.x * sine + corner.y * cosine, 0, 1) }
+  end,
+  fragment = function() return shader.vec4(0.2, 0.7, 1, 1) end,
+}
+
+return function(given: settings.Settings): (deltaSeconds: number) -> ()
+  local path, tokens, cancelAt = given.path, given.tokens, given.cancel
+  local device = jess.gpu.device { power = given.power }
+  local window = jess.gpu.window(device, { title = 'frames', width = 640, height = 480 })
+  local format = assert(window.format)
+  local pipeline = device:pipeline(program, { colors = { format } })
+  local corners = render.vertices(program.layout, 3)
+  corners:set(1, 'position', { 0, 0.8 })
+  corners:set(2, 'position', { -0.7, -0.5 })
+  corners:set(3, 'position', { 0.7, -0.5 })
+  local vertices = device:buffer(corners.stride * corners.count, 'vertex')
+  corners:upload(vertices)
+  device:drawSet { pipeline = pipeline, vertices = vertices, count = 3, tags = { 'scene' } }
+  local turning = render.block(program.layout, 'pass')
+  local turningBuffer = device:buffer(turning.size, 'uniform')
+  window:show(
+    device:plan {
+      viewport = { width = window.width, height = window.height },
+      targets = { { name = 'screen', format = format, imported = true } },
+      passes = {
+        {
+          name = 'scene',
+          kind = 'draw',
+          tags = { 'scene' },
+          pass = pipeline:bind('pass', { [0] = turningBuffer }),
+          colors = { { target = 'screen', clear = { 0.05, 0.05, 0.08, 1 } } },
+        },
+      },
+    },
+    'screen'
+  )
+
+  local engine = tensor.engine(device)
+  local found, problem = llm.open(path)
+  local opened = assert(found, problem)
+  local made, wrong = llm.load(engine, opened, { capacity = 512, slices = given.slices })
+  local loaded = assert(made, wrong)
+
+  local angle = 0
+  local state = 'loading'
+  local settling = 0
+  local deltas: { number }, works: { number } = {}, {}
+  local session: llm.Session?
+  local generation: llm.Generation?
+  local arrived, began, cancelled, after = 0, 0, 0, 0
+  local text: { string } = {}
+
+  local shown, since = 0, os.clock()
+  -- When the frame before this one began. A frame's own delta is clamped, and isn't what is shown.
+  local before, normal = since, 0
+  local function report(name: string)
+    local seconds, presented = os.clock() - since, window.frames - shown
+    local sorted = table.clone(deltas)
+    table.sort(sorted)
+    table.sort(works)
+    if normal == 0 then
+      normal = sorted[math.ceil(#sorted / 2)]
+    end
+
+    local late = 0
+    for _, delta in deltas do
+      if delta > 1.5 * normal then
+        late += 1
+      end
+    end
+
+    local function at(list: { number }, part: number): number
+      return list[math.max(1, math.ceil(#list * part))] * 1000
+    end
+
+    print(
+      string.format(
+        '%s: %d frames, ms median %.2f, 95%% %.2f, most %.2f; %d longer than half again a frame alone; script ms median %.2f, most %.2f',
+        name,
+        #deltas,
+        at(sorted, 0.5),
+        at(sorted, 0.95),
+        at(sorted, 1),
+        late,
+        at(works, 0.5),
+        at(works, 1)
+      )
+    )
+
+    print(string.format('%s: %d pictures shown in %.2f s, %.1f a second', name, presented, seconds, presented / seconds))
+    shown, since = window.frames, os.clock()
+    table.clear(deltas)
+    table.clear(works)
+  end
+
+  local function start()
+    local ready, missing = loaded.session()
+    local usable = assert(ready, missing)
+    session = usable
+    began = os.clock()
+    generation = assert(usable:generate {
+      ids = opened.tokenizer:encode 'The capital of France is',
+      most = tokens,
+      token = function(id)
+        arrived += 1
+        table.insert(text, opened.tokenizer:piece(id))
+        if cancelAt > 0 and arrived == cancelAt and generation then
+          generation:cancel()
+          cancelled = os.clock()
+        end
+      end,
+      done = function(reason)
+        local seconds = os.clock() - began
+        print(`{reason}: {arrived} tokens in {seconds} s, {arrived / seconds} a second`)
+      end,
+    })
+  end
+
+  print(`adapter: {device.name} ({device.backend})`)
+
+  return function(deltaSeconds: number)
+      angle += deltaSeconds
+      turning:set('angle', angle)
+      turning:upload(turningBuffer)
+      if state == 'loading' then
+        if loaded.loading:poll() then
+          state = 'settling'
+        end
+
+        return
+      end
+
+      if state == 'settling' then
+        settling += 1
+        if settling == 60 then
+          -- Compiling the plan takes a while, and isn't what is measured.
+          start()
+          state = 'steady'
+        end
+
+        return
+      end
+
+      settling += 1
+      if settling < 70 then
+        shown, since = window.frames, os.clock()
+        before = since
+        return
+      end
+
+      local now = os.clock()
+      table.insert(deltas, now - before)
+      before = now
+      table.insert(works, application.frameStats().work)
+      if state == 'steady' then
+        if #deltas == Steady then
+          report 'alone'
+          state = 'decoding'
+          began = os.clock()
+        end
+
+        return
+      end
+
+      local going = generation
+      if state == 'decoding' and going and not going:poll() then
+        report 'decoding'
+        state = 'after'
+      elseif state == 'after' then
+        after += 1
+        if after == 60 then
+          report 'after'
+          print(table.concat(text))
+          print(`held {#(assert(session).held)}, reason {if going then going.reason else nil}`)
+          application.exit(0)
+        end
+      end
+  end
+end
