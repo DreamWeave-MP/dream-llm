@@ -1,0 +1,24 @@
+--!strict
+-- What a model file is, whichever format it has: its tensors, and what it says of itself.
+
+--- A tensor of a file: `format` is one of `@jess/tensor`'s, `shape` from the slowest dimension to
+--- the fastest, and `offset` counts from the start of the file.
+export type Entry = {
+  name: string,
+  format: string,
+  shape: { number },
+  offset: number,
+  bytes: number,
+}
+
+export type Value = string | number | boolean | { Value }
+
+export type File = {
+  format: 'gguf' | 'safetensors',
+  entries: { Entry },
+  --- The entries, by name.
+  named: { [string]: Entry },
+  metadata: { [string]: Value },
+}
+
+return nil

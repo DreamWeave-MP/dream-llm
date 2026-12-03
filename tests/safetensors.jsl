@@ -1,0 +1,89 @@
+--!strict
+local safetensors = require '../src/safetensors'
+local source = require '../src/source'
+local test = require '@jess/test'
+
+local suite, expect = test.new(), test.expect
+
+local function file(header: string, data: number): buffer
+  return buffer.fromstring(string.pack('<I8', #header) .. header .. string.rep('x', data))
+end
+
+local Header = '{"__metadata__":{"made":"here"},"a":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]},'
+  .. '"b":{"dtype":"F16","shape":[4],"data_offsets":[24,32]}}     '
+
+local function problem(bytes: buffer): string
+  local found, wrong = safetensors.read(source.buffer(bytes))
+  expect(found).toBe(nil)
+  return wrong or ''
+end
+
+local function one(described: string): string return problem(file(`\{"a":{described}\}`, 64)) end
+
+suite.describe('safetensors', function()
+  suite.it('reads tensors in the order they lie', function()
+    expect(#Header % 4).toBe(0)
+    local found, wrong = safetensors.read(source.buffer(file(Header, 32)))
+    expect(wrong).toBe(nil)
+    local read = assert(found)
+    expect(read.metadata.made).toBe 'here'
+    expect(read.entries[1]).toEqual {
+      name = 'a',
+      format = 'f32',
+      shape = { 2, 3 },
+      offset = 8 + #Header,
+      bytes = 24,
+    }
+
+    expect(read.named.b.offset).toBe(8 + #Header + 24)
+  end)
+
+  suite.it('refuses a file cut short anywhere, and survives any byte changed', function()
+    local bytes = file(Header, 32)
+    local size = buffer.len(bytes)
+    for length = 0, size - 1 do
+      local part = buffer.create(length)
+      buffer.copy(part, 0, bytes, 0, length)
+      expect(#problem(part) > 0).toBe(true)
+    end
+
+    for at = 0, 7 + #Header do
+      local before = buffer.readu8(bytes, at)
+      for _, changed in { 0, 34, 57, 93, 125, 255 } do
+        buffer.writeu8(bytes, at, changed)
+        local found, wrong = safetensors.read(source.buffer(bytes))
+        if found then
+          for _, entry in found.entries do
+            expect(entry.offset >= 0 and entry.offset + entry.bytes <= size).toBe(true)
+          end
+        else
+          expect(type(wrong)).toBe 'string'
+        end
+      end
+
+      buffer.writeu8(bytes, at, before)
+    end
+  end)
+
+  suite.it('says what is wrong', function()
+    expect(problem(buffer.create(3))).toBe '3 bytes is too few for a safetensors file'
+    expect(problem(buffer.fromstring(string.rep('\255', 16)))).toBe(
+      `the header takes {2 ^ 64} bytes: at most 16777216 are read`
+    )
+    expect(string.find(problem(file('[', 0)), 'isn\'t a JSON object', 1, true) ~= nil).toBe(true)
+    expect(one '{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}').toBe 'tensor a is BF16, which no kernel reads'
+    expect(one '{"dtype":"F32","data_offsets":[0,2]}').toBe 'tensor a has no shape, or no data_offsets'
+    expect(one '{"dtype":"F32","shape":[2],"data_offsets":[0,4]}').toBe(
+      'tensor a takes 8 bytes, and its data_offsets span 4'
+    )
+    expect(one '{"dtype":"F32","shape":[-1],"data_offsets":[0,4]}').toBe(
+      'tensor a\'s shape isn\'t 1 to 4 whole numbers of at least 1'
+    )
+    expect(one '3').toBe 'tensor a isn\'t described by an object'
+    expect(string.find(one '{"dtype":"F32","shape":[999],"data_offsets":[0,3996]}', 'aren\'t a range', 1, true) ~= nil).toBe(
+      true
+    )
+  end)
+end)
+
+return suite

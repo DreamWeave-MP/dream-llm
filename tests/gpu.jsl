@@ -1,0 +1,224 @@
+--!strict
+-- A whole model, small and random, from a file on disk to the tokens it decodes. It needs a GPU; a
+-- software one will do.
+local fixture = require './fixture'
+local llm = require '@dream-llm'
+local fs = require '@dream/fs'
+local tensor = require '@jess/tensor'
+local test = require '@jess/test'
+
+local suite, expect = test.new(), test.expect
+
+local Width, Hidden, Layers, Capacity = 32, 64, 4, 48
+
+local function tokens(): ({ string }, { number })
+  local words: { string }, kinds: { number } = {}, {}
+  local extra = 256
+  for byte = 0, 255 do
+    local printable = byte >= 33 and byte <= 126 or byte >= 161 and byte <= 172 or byte >= 174
+    words[byte + 1] = utf8.char(if printable then byte else extra)
+    kinds[byte + 1] = 1
+    if not printable then
+      extra += 1
+    end
+  end
+
+  return words, kinds
+end
+
+--- A model of `architecture` whose matrices are q4_0 and whose vectors are f32, in a file.
+local function written(architecture: string): string
+  math.randomseed(8401)
+  local parts: { string } = {}
+  local length = 0
+  local given: { fixture.Given } = {}
+  local function add(name: string, dimensions: { number }, kind: number)
+    local part: { string } = {}
+    if kind == 0 then
+      for index = 1, dimensions[1] do
+        part[index] = string.pack('<f', 0.5 + math.random())
+      end
+    else
+      for index = 1, dimensions[1] * dimensions[2] // 32 do
+        local block = string.pack('<I2', 0x2400 + math.random(0, 1023))
+        for _ = 1, 16 do
+          block ..= string.char(math.random(0, 255))
+        end
+
+        part[index] = block
+      end
+    end
+
+    local bytes = table.concat(part)
+    table.insert(given, { name = name, dimensions = dimensions, kind = kind, offset = length })
+    bytes ..= string.rep('\0', -#bytes % 32)
+    length += #bytes
+    table.insert(parts, bytes)
+  end
+
+  add('output_norm.weight', { Width }, 0)
+  add('token_embd.weight', { Width, 256 }, 2)
+  for index = 0, Layers - 1 do
+    local at = `blk.{index}`
+    add(`{at}.attn_norm.weight`, { Width }, 0)
+    add(`{at}.attn_q.weight`, { Width, Width }, 2)
+    add(`{at}.attn_k.weight`, { Width, Width // 2 }, 2)
+    add(`{at}.attn_v.weight`, { Width, Width // 2 }, 2)
+    add(`{at}.attn_output.weight`, { Width, Width }, 2)
+    add(`{at}.ffn_norm.weight`, { Width }, 0)
+    add(`{at}.ffn_gate.weight`, { Width, Hidden }, 2)
+    add(`{at}.ffn_up.weight`, { Width, Hidden }, 2)
+    add(`{at}.ffn_down.weight`, { Hidden, Width }, 2)
+  end
+
+  local words, kinds = tokens()
+  local keys: { fixture.Key } = {
+    fixture.text('general.architecture', architecture),
+    fixture.number(`{architecture}.block_count`, Layers),
+    fixture.number(`{architecture}.embedding_length`, Width),
+    fixture.number(`{architecture}.feed_forward_length`, Hidden),
+    fixture.number(`{architecture}.attention.head_count`, 4),
+    fixture.number(`{architecture}.attention.head_count_kv`, 2),
+    fixture.number(`{architecture}.context_length`, Capacity),
+    fixture.real(`{architecture}.attention.layer_norm_rms_epsilon`, 1e-5),
+    fixture.text('tokenizer.ggml.model', 'gpt2'),
+    fixture.text('tokenizer.ggml.pre', 'llama-bpe'),
+    fixture.texts('tokenizer.ggml.tokens', words),
+    fixture.numbers('tokenizer.ggml.token_type', kinds),
+    fixture.texts('tokenizer.ggml.merges', {}),
+  }
+
+  local bytes = fixture.gguf(keys, given, table.concat(parts))
+  local path = `dream-llm-test-{architecture}.gguf`
+  local wrote, problem = fs.writeFile(path, bytes)
+  assert(wrote, problem)
+  return path
+end
+
+local engine = tensor.engine(jess.gpu.device())
+
+local function session(path: string): (llm.Session, llm.Opened)
+  local opened = assert(llm.open(path))
+  local loaded = assert(llm.load(engine, opened, { positions = 8 }))
+  loaded.loading:wait()
+  expect(loaded.loading:loaded()).toBe(loaded.loading.bytes)
+  return assert(loaded.session()), opened
+end
+
+local function finished(generation: llm.Generation): { number }
+  while generation:poll() do
+  end
+
+  return generation.ids
+end
+
+suite.describe('a model on a GPU', function()
+  suite.it('decodes the same whether it reads its ids at once or goes on from them', function()
+    for _, architecture in { 'llama', 'smollm3' } do
+      local path = written(architecture)
+      local first, opened = session(path)
+      local ids = opened.tokenizer:encode 'A longer prompt than one run reads.'
+      expect(#ids > 8).toBe(true)
+      local whole = finished(assert(first:generate { ids = ids, most = 8 }))
+      expect(#whole).toBe(8)
+
+      -- The same ids in two halves: the cache goes on from the first.
+      local second = session(path)
+      finished(assert(second:generate { ids = table.move(ids, 1, 11, 1, {}), most = 1 }))
+      expect(second.held).toEqual(table.move(ids, 1, 11, 1, {}))
+      local rest = table.move(ids, 12, #ids, 1, {})
+      expect(finished(assert(second:generate { ids = rest, most = 8 }))).toEqual(whole)
+
+      -- And again after forgetting back to the first half.
+      second:keep(11)
+      expect(finished(assert(second:generate { ids = rest, most = 8 }))).toEqual(whole)
+      fs.remove(path)
+    end
+  end)
+
+  suite.it('says why it ended', function()
+    local path = written 'llama'
+    local made = session(path)
+    local arrived: { number }, ended: { string } = {}, {}
+    local generation = assert(made:generate {
+      ids = { 1, 2, 3 },
+      token = function(id) table.insert(arrived, id) end,
+      done = function(reason) table.insert(ended, reason) end,
+    })
+
+    local ids = finished(generation)
+    expect(generation.reason).toBe 'full'
+    expect(#made.held).toBe(Capacity)
+    -- The last new id is past what the cache has room for.
+    expect(#ids).toBe(Capacity - 3 + 1)
+    expect(arrived).toEqual(ids)
+    expect(ended).toEqual { 'full' }
+
+    local _, none = made:generate { ids = { 1 } }
+    expect(none).toBe '1 ids after 48 are more than the 48 the cache holds'
+
+    made:keep(0)
+    local stopped = assert(made:generate { ids = { 1, 2, 3 }, stops = { ids[1] } })
+    expect(finished(stopped)).toEqual {}
+    expect(stopped.reason).toBe 'stop'
+    fs.remove(path)
+  end)
+
+  suite.it('cancels within a token, and goes on from what the cache holds', function()
+    local path = written 'llama'
+    local made = session(path)
+    local other = session(path)
+    local expected = finished(assert(other:generate { ids = { 5, 6, 7 }, most = 6 }))
+    local generation: llm.Generation?
+    local count = 0
+    generation = assert(made:generate {
+      ids = { 5, 6, 7 },
+      token = function()
+        count += 1
+        if count == 3 and generation then
+          generation:cancel()
+        end
+      end,
+    })
+
+    local going = assert(generation)
+    local _, busy = made:generate { ids = { 1 } }
+    expect(busy).toBe 'another generation is going'
+    expect(finished(going)).toEqual(table.move(expected, 1, 3, 1, {}))
+    expect(going.reason).toBe 'cancelled'
+    expect(count).toBe(3)
+    expect(going:poll()).toBe(false)
+
+    -- The third id was never read, so it is where the next generation starts.
+    expect(made.held).toEqual { 5, 6, 7, expected[1], expected[2] }
+    local after = finished(assert(made:generate { ids = { expected[3] }, most = 3 }))
+    expect(after).toEqual(table.move(expected, 4, 6, 1, {}))
+    fs.remove(path)
+  end)
+
+  suite.it('gives a seed the same text twice', function()
+    local path = written 'llama'
+    local sampling: llm.Sampling = { temperature = 1, topK = 20, topP = 0.95, repetition = 1.1, seed = 42 }
+    local texts: { string } = {}
+    for index = 1, 2 do
+      local made = session(path)
+      texts[index] =
+        table.concat(finished(assert(made:generate { ids = { 1, 2 }, most = 30, sampling = sampling })), ' ')
+    end
+
+    expect(texts[2]).toBe(texts[1])
+    fs.remove(path)
+  end)
+
+  suite.it('refuses a model it can\'t build', function()
+    local path = written 'gemma'
+    local made, problem = llm.open(path)
+    expect(made).toBe(nil)
+    expect(problem).toBe(`{path}: the architecture is gemma: only llama and smollm3 are built`)
+    fs.remove(path)
+    local _, missing = llm.open 'nothing.gguf'
+    expect(type(missing)).toBe 'string'
+  end)
+end)
+
+return suite

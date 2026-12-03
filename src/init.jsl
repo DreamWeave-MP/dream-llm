@@ -1,0 +1,104 @@
+--!strict
+-- @dream-llm: language models on the GPU, over @jess/tensor: a model file's header and tensors, the
+-- tokenizer it carries, its graph, and the loop that decodes. A caller needs filesystem.read for the
+-- file it names, and gpu.device.
+local file = require '@self/file'
+local gguf = require '@self/gguf'
+local loader = require '@self/loader'
+local makeSampler = require '@self/sampler'
+local makeSession = require '@self/session'
+local model = require '@self/model'
+local safetensors = require '@self/safetensors'
+local source = require '@self/source'
+local tokenizer = require '@self/tokenizer'
+local tensor = require '@jess/tensor'
+
+export type Entry = file.Entry
+export type File = file.File
+export type Source = source.Source
+export type Tokenizer = tokenizer.Tokenizer
+export type Config = model.Config
+export type Options = model.Options
+export type Loading = loader.Loading
+export type Sampling = makeSampler.Options
+export type Session = makeSession.Session
+export type Generation = makeSession.Generation
+export type Request = makeSession.Request
+export type Reason = makeSession.Reason
+
+--- A model file opened: what is in it, and nothing on the GPU yet.
+export type Opened = { path: string, file: File, config: Config, tokenizer: Tokenizer }
+
+--- A model on the GPU once its loading is done.
+export type Loaded = { loading: Loading, session: () -> (Session?, string?) }
+
+local dreamLlm = {}
+
+--- A model file's tensors and metadata, whichever of the two formats it has, or nil and what is
+--- wrong with it.
+function dreamLlm.read(from: Source): (File?, string?)
+  local magic = from.read(0, 4)
+  if magic and buffer.readstring(magic, 0, 4) == 'GGUF' then
+    return gguf.read(from)
+  end
+
+  return safetensors.read(from)
+end
+
+--- Opens the GGUF model at `path`: the file, the model, and the tokenizer it has, or nil and what it
+--- doesn't.
+function dreamLlm.open(path: string): (Opened?, string?)
+  local from, problem = source.file(path)
+  if not from then
+    return nil, problem
+  end
+
+  local found, wrong = dreamLlm.read(from)
+  if not found then
+    return nil, `{path}: {wrong}`
+  end
+
+  local config, unknown = model.config(found)
+  if not config then
+    return nil, `{path}: {unknown}`
+  end
+
+  local words, unread = tokenizer.read(found.metadata)
+  if not words then
+    return nil, `{path}: {unread}`
+  end
+
+  return { path = path, file = found, config = config, tokenizer = words }, nil
+end
+
+--- Starts loading an opened model, and gives what makes a session of it once it is there. Each
+--- session is a cache of its own over the same weights.
+function dreamLlm.load(engine: tensor.Engine, opened: Opened, options: Options?): (Loaded?, string?)
+  local loading, problem = loader.load(engine, opened.path, opened.file.entries)
+  if not loading then
+    return nil, problem
+  end
+
+  local given: Options = options or {}
+  local capacity = math.min(given.capacity or 2048, opened.config.context)
+  local positions = math.min(given.positions or 32, capacity)
+  local function session(): (Session?, string?)
+    local graph, missing = model.graph(engine, opened.config, loading.tensors, given)
+    if not graph then
+      return nil, missing
+    end
+
+    return makeSession(graph:compile(), positions, capacity), nil
+  end
+
+  return { loading = loading, session = session }, nil
+end
+
+dreamLlm.sampler = makeSampler
+dreamLlm.session = makeSession
+dreamLlm.source = source
+dreamLlm.tokenizer = tokenizer.read
+dreamLlm.graph = model.graph
+dreamLlm.config = model.config
+
+return table.freeze(dreamLlm)

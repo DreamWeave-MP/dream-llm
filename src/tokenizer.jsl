@@ -1,0 +1,335 @@
+--!strict
+-- Text to token ids and back, as the model file's own vocabulary says: byte-level pair merging, the
+-- kind GGUF calls `gpt2`, with the splits of the pre-tokenizers named below. Any other kind is
+-- refused by name.
+local bytes = require '@dream/bytes'
+local file = require './file'
+
+export type Tokenizer = {
+  --- How many ids there are.
+  size: number,
+  --- The id a text starts with and the one that ends it, if the file says.
+  begins: number?,
+  ends: number?,
+  --- Whether the file says a text starts with `begins`.
+  addBegins: boolean,
+  --- The ids of `text`. With `special`, a control token's own text in it is that token.
+  encode: (self: Tokenizer, text: string, special: boolean?) -> { number },
+  --- The text of ids. A control token has none, unless `special` says to show it.
+  decode: (self: Tokenizer, ids: { number }, special: boolean?) -> string,
+  --- The bytes of one id, which may be part of a character.
+  piece: (self: Tokenizer, id: number, special: boolean?) -> string,
+}
+
+--- The splits llama.cpp's llama-vocab.cpp gives `llama-bpe`, and `smaug-bpe` after it. Its last
+--- alternatives, `\s+(?!\S)` and `\s+`, look ahead, which is done by hand below.
+local Llama =
+  [[(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+]]
+
+local Splits: { [string]: string } = {
+  ['llama-bpe'] = Llama,
+  ['llama3'] = Llama,
+  ['llama-v3'] = Llama,
+  ['smaug-bpe'] = Llama,
+}
+
+--- GGUF's kinds of token that are whole in a text.
+local Control, UserDefined = 3, 4
+
+--- How many pieces' ids are kept, so a word met again isn't merged again.
+local MostKept = 16384
+
+local tokenizer = {}
+
+--- The character each byte is written as in the vocabulary, GPT-2's way: itself where it is
+--- printable, and otherwise the next from 256.
+local function characters(): { [number]: string }
+  local found: { [number]: string } = {}
+  local extra = 256
+  for byte = 0, 255 do
+    local printable = byte >= 33 and byte <= 126 or byte >= 161 and byte <= 172 or byte >= 174
+    if printable then
+      found[byte] = utf8.char(byte)
+    else
+      found[byte] = utf8.char(extra)
+      extra += 1
+    end
+  end
+
+  return found
+end
+
+local Characters = characters()
+
+local function bytesOf(): { [string]: string }
+  local found: { [string]: string } = {}
+  for byte, character in Characters do
+    found[character] = string.char(byte)
+  end
+
+  return found
+end
+
+local Bytes = bytesOf()
+
+local function strings(metadata: { [string]: file.Value }, key: string): { string }?
+  local list = metadata[key]
+  if type(list) ~= 'table' then
+    return nil
+  end
+
+  for _, element in list do
+    if type(element) ~= 'string' then
+      return nil
+    end
+  end
+
+  return list :: { string }
+end
+
+--- The length of the character that ends before byte `finish`, counted from 0.
+local function lastCharacter(text: string, finish: number): number
+  local length = 1
+  while length < 4 and bit32.band(string.byte(text, finish - length + 1) or 0, 0xc0) == 0x80 do
+    length += 1
+  end
+
+  return length
+end
+
+--- A file's tokenizer, or nil and why there isn't one.
+function tokenizer.read(metadata: { [string]: file.Value }): (Tokenizer?, string?)
+  local kind, split = metadata['tokenizer.ggml.model'], metadata['tokenizer.ggml.pre']
+  if kind ~= 'gpt2' then
+    return nil, `the tokenizer is {tostring(kind)}: only gpt2 is read`
+  end
+
+  local pattern = Splits[tostring(split)]
+  if not pattern then
+    return nil, `the pre-tokenizer is {tostring(split)}: only llama-bpe, llama3, llama-v3, and smaug-bpe are read`
+  end
+
+  local tokens = strings(metadata, 'tokenizer.ggml.tokens')
+  local merges = strings(metadata, 'tokenizer.ggml.merges')
+  if not tokens or not merges then
+    return nil, 'tokenizer.ggml.tokens or tokenizer.ggml.merges isn\'t a list of strings'
+  end
+
+  local kinds = metadata['tokenizer.ggml.token_type']
+  if type(kinds) ~= 'table' or #kinds ~= #tokens then
+    return nil, 'tokenizer.ggml.token_type isn\'t a kind for each token'
+  end
+
+  local ids: { [string]: number } = {}
+  local whole: { string } = {}
+  local control: { [number]: boolean } = {}
+  local user: { [string]: boolean } = {}
+  for index, token in tokens do
+    ids[token] = index - 1
+    local tokenKind = kinds[index]
+    if tokenKind == Control then
+      control[index - 1] = true
+      table.insert(whole, token)
+    elseif tokenKind == UserDefined then
+      user[token] = true
+      table.insert(whole, token)
+    end
+  end
+
+  local ranks: { [string]: number } = {}
+  for index, merge in merges do
+    ranks[merge] = index
+  end
+
+  local pieces, spacesOnly = bytes.regex(pattern), bytes.regex [[^\s+$]]
+  -- The longest of the whole tokens that start at a place wins.
+  table.sort(whole, function(left: string, right: string)
+    if #left ~= #right then
+      return #left > #right
+    end
+
+    return left < right
+  end)
+
+  local function parts(include: (token: string) -> boolean): dream_bytes_Regex?
+    local escaped: { string } = {}
+    for _, token in whole do
+      if token ~= '' and include(token) then
+        table.insert(escaped, bytes.regexEscape(token))
+      end
+    end
+
+    if #escaped == 0 then
+      return nil
+    end
+
+    return bytes.regex(table.concat(escaped, '|'))
+  end
+
+  local wholeOnes = parts(function() return true end)
+  local userOnes = parts(function(token) return user[token] == true end)
+  local known: { [string]: { number } } = {}
+  local knownCount = 0
+
+  --- The ids of one piece: its bytes' characters, the pair that merged first merged first.
+  local function merged(piece: string): { number }
+    local kept = known[piece]
+    if kept then
+      return kept
+    end
+
+    local symbols: { string } = table.create(#piece, '')
+    for index = 1, #piece do
+      symbols[index] = Characters[string.byte(piece, index)]
+    end
+
+    while #symbols > 1 do
+      local best, rank = 0, math.huge
+      for index = 1, #symbols - 1 do
+        local found = ranks[`{symbols[index]} {symbols[index + 1]}`]
+        if found and found < rank then
+          best, rank = index, found
+        end
+      end
+
+      if best == 0 then
+        break
+      end
+
+      symbols[best] ..= symbols[best + 1]
+      table.remove(symbols, best + 1)
+    end
+
+    local result: { number } = {}
+    for _, symbol in symbols do
+      local id = ids[symbol]
+      if id then
+        table.insert(result, id)
+        continue
+      end
+
+      -- Nothing the merges make should be missing; a byte's own token is what there is.
+      for _, character in utf8.codes(symbol) do
+        local single = ids[utf8.char(character)]
+        if single then
+          table.insert(result, single)
+        end
+      end
+    end
+
+    if knownCount < MostKept then
+      known[piece] = result
+      knownCount += 1
+    end
+
+    return result
+  end
+
+  local function plain(text: string, into: { number })
+    local at = 0
+    --- Adds the ids of the bytes up to `finish` that no split takes, which aren't UTF-8.
+    local function skip(finish: number)
+      if finish > at then
+        table.move(merged(string.sub(text, at + 1, finish)), 1, finish - at, #into + 1, into)
+      end
+    end
+
+    while at < #text do
+      local first, finish = pieces:find(text, at)
+      if not first or not finish then
+        break
+      end
+
+      skip(first)
+      -- `\s+(?!\S)`: a run of spaces before something leaves the last one to it.
+      local run = string.sub(text, first + 1, finish)
+      local last = lastCharacter(text, finish)
+      local spaces = spacesOnly:isMatch(run)
+      if spaces and finish < #text and finish - first > last and not string.find(run, '[\r\n]$') then
+        finish -= last
+        run = string.sub(text, first + 1, finish)
+      end
+
+      for _, id in merged(run) do
+        table.insert(into, id)
+      end
+
+      at = finish
+    end
+
+    skip(#text)
+  end
+
+  local function encode(text: string, special: boolean?): { number }
+    local result: { number } = {}
+    local divider = if special then wholeOnes else userOnes
+    local at = 0
+    if divider then
+      for found, first, finish in divider:matches(text) do
+        if not found or not first or not finish then
+          break
+        end
+
+        plain(string.sub(text, at + 1, first), result)
+        table.insert(result, ids[found])
+        at = finish
+      end
+    end
+
+    plain(string.sub(text, at + 1), result)
+    return result
+  end
+
+  local function piece(id: number, special: boolean?): string
+    local token = tokens[id + 1]
+    if not token then
+      return ''
+    end
+
+    if control[id] then
+      return if special then token else ''
+    end
+
+    if user[token] then
+      return token
+    end
+
+    local written: { string } = {}
+    for _, code in utf8.codes(token) do
+      local character = utf8.char(code)
+      table.insert(written, Bytes[character] or character)
+    end
+
+    return table.concat(written)
+  end
+
+  local function id(key: string): number?
+    local found = metadata[key]
+    return if type(found) == 'number' and tokens[found + 1] then found else nil
+  end
+
+  for index, token in tokens do
+    if not utf8.len(token) then
+      return nil, `token {index - 1} isn't UTF-8`
+    end
+  end
+
+  return {
+    size = #tokens,
+    begins = id 'tokenizer.ggml.bos_token_id',
+    ends = id 'tokenizer.ggml.eos_token_id',
+    addBegins = metadata['tokenizer.ggml.add_bos_token'] == true,
+    encode = function(_, text, special) return encode(text, special) end,
+    decode = function(_, given, special)
+      local written: { string } = {}
+      for index, one in given do
+        written[index] = piece(one, special)
+      end
+
+      return table.concat(written)
+    end,
+    piece = function(_, one, special) return piece(one, special) end,
+  }, nil
+end
+
+return table.freeze(tokenizer)

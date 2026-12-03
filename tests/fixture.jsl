@@ -1,0 +1,139 @@
+--!strict
+-- Writes small GGUF files to read.
+
+export type Given = { name: string, dimensions: { number }, kind: number, offset: number }
+
+export type Writer = {
+  u8: (value: number) -> (),
+  u32: (value: number) -> (),
+  u64: (value: number) -> (),
+  f32: (value: number) -> (),
+  text: (value: string) -> (),
+  raw: (value: string) -> (),
+  --- How many bytes there are.
+  length: () -> number,
+  finish: () -> buffer,
+}
+
+local fixture = {}
+
+function fixture.writer(): Writer
+  local parts: { string } = {}
+  local length = 0
+  local function raw(value: string)
+    table.insert(parts, value)
+    length += #value
+  end
+
+  local function u32(value: number) raw(string.pack('<I4', value)) end
+
+  local function u64(value: number)
+    u32(value % 2 ^ 32)
+    u32(value // 2 ^ 32)
+  end
+
+  return {
+    u8 = function(value) raw(string.char(value)) end,
+    u32 = u32,
+    u64 = u64,
+    f32 = function(value) raw(string.pack('<f', value)) end,
+    text = function(value)
+      u64(#value)
+      raw(value)
+    end,
+    raw = raw,
+    length = function() return length end,
+    finish = function() return buffer.fromstring(table.concat(parts)) end,
+  }
+end
+
+--- A key of metadata: how to write its type and value.
+export type Key = { name: string, write: (to: Writer) -> () }
+
+function fixture.number(name: string, value: number): Key
+  return {
+    name = name,
+    write = function(to)
+      to.u32(4)
+      to.u32(value)
+    end,
+  }
+end
+
+function fixture.real(name: string, value: number): Key
+  return {
+    name = name,
+    write = function(to)
+      to.u32(6)
+      to.f32(value)
+    end,
+  }
+end
+
+function fixture.text(name: string, value: string): Key
+  return {
+    name = name,
+    write = function(to)
+      to.u32(8)
+      to.text(value)
+    end,
+  }
+end
+
+function fixture.texts(name: string, values: { string }): Key
+  return {
+    name = name,
+    write = function(to)
+      to.u32(9)
+      to.u32(8)
+      to.u64(#values)
+      for _, value in values do
+        to.text(value)
+      end
+    end,
+  }
+end
+
+function fixture.numbers(name: string, values: { number }): Key
+  return {
+    name = name,
+    write = function(to)
+      to.u32(9)
+      to.u32(5)
+      to.u64(#values)
+      for _, value in values do
+        to.u32(value)
+      end
+    end,
+  }
+end
+
+--- A file of `keys` and `tensors`, and `data` bytes after them.
+function fixture.gguf(keys: { Key }, tensors: { Given }, data: string): buffer
+  local to = fixture.writer()
+  to.raw 'GGUF'
+  to.u32(3)
+  to.u64(#tensors)
+  to.u64(#keys)
+  for _, key in keys do
+    to.text(key.name)
+    key.write(to)
+  end
+
+  for _, given in tensors do
+    to.text(given.name)
+    to.u32(#given.dimensions)
+    for _, size in given.dimensions do
+      to.u64(size)
+    end
+
+    to.u32(given.kind)
+    to.u64(given.offset)
+  end
+
+  to.raw(string.rep('\0', -to.length() % 32))
+  to.raw(data)
+  return to.finish()
+end
+
+return table.freeze(fixture)

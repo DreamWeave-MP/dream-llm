@@ -1,0 +1,25 @@
+manifest_version = 1
+
+[package]
+id = "org.dreamweave.dream-llm"
+version = "0.1.0"
+jess_api = "1"
+include = ["src", "tests", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+tests = [
+  "tests/gguf.jsl",
+  "tests/safetensors.jsl",
+  "tests/tokenizer.jsl",
+  "tests/session.jsl",
+  "tests/gpu.jsl",
+  "tests/style.jsl",
+]
+
+[modules]
+"@dream-llm" = "src/init.jsl"
+
+# The module is inert API. Its caller needs gpu.device, and filesystem.read for the model it opens.
+
+[[layer]]
+id = "dream-llm.core"
+requires = []
+exports = ["@dream-llm"]

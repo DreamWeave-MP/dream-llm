@@ -1,0 +1,174 @@
+--!strict
+-- The GGUF reader: what it reads, and that no damage to a file does worse than refuse it.
+local fixture = require './fixture'
+local gguf = require '../src/gguf'
+local source = require '../src/source'
+local test = require '@jess/test'
+
+local suite, expect = test.new(), test.expect
+
+local Keys: { fixture.Key } = {
+  fixture.text('general.architecture', 'llama'),
+  fixture.number('llama.block_count', 2),
+  fixture.real('llama.epsilon', 0.5),
+  fixture.texts('words', { 'a', 'bc', '' }),
+  fixture.numbers('kinds', { 1, 2, 3 }),
+}
+
+local Tensors: { fixture.Given } = {
+  { name = 'matrix', dimensions = { 32, 2 }, kind = 2, offset = 0 },
+  { name = 'vector', dimensions = { 4 }, kind = 0, offset = 64 },
+}
+
+local Data = string.rep('x', 64 + 16)
+
+local function problem(bytes: buffer): string
+  local found, wrong = gguf.read(source.buffer(bytes))
+  expect(found).toBe(nil)
+  return wrong or ''
+end
+
+local function refused(keys: { fixture.Key }, tensors: { fixture.Given }): string
+  return problem(fixture.gguf(keys, tensors, Data))
+end
+
+suite.describe('gguf', function()
+  suite.it('reads metadata and tensors', function()
+    local bytes = fixture.gguf(Keys, Tensors, Data)
+    local found, wrong = gguf.read(source.buffer(bytes))
+    expect(wrong).toBe(nil)
+    local file = assert(found)
+    expect(file.metadata['general.architecture']).toBe 'llama'
+    expect(file.metadata['llama.block_count']).toBe(2)
+    expect(file.metadata['llama.epsilon']).toBe(0.5)
+    expect(file.metadata.words).toEqual { 'a', 'bc', '' }
+    expect(file.metadata.kinds).toEqual { 1, 2, 3 }
+    local data = buffer.len(bytes) - #Data
+    expect(data % 32).toBe(0)
+    expect(file.entries[1]).toEqual {
+      name = 'matrix',
+      format = 'q4_0',
+      shape = { 2, 32 },
+      offset = data,
+      bytes = 36,
+    }
+
+    expect(file.named.vector.offset).toBe(data + 64)
+  end)
+
+  suite.it('refuses a file cut short anywhere', function()
+    local bytes = fixture.gguf(Keys, Tensors, Data)
+    for length = 0, buffer.len(bytes) - 1 do
+      local part = buffer.create(length)
+      buffer.copy(part, 0, bytes, 0, length)
+      expect(#problem(part) > 0).toBe(true)
+    end
+  end)
+
+  suite.it('survives any byte of it changed', function()
+    local bytes = fixture.gguf(Keys, Tensors, Data)
+    local size = buffer.len(bytes)
+    for at = 0, size - #Data - 1 do
+      local before = buffer.readu8(bytes, at)
+      for _, changed in { 0, 1, 127, 128, 255 } do
+        buffer.writeu8(bytes, at, changed)
+        local found, wrong = gguf.read(source.buffer(bytes))
+        -- Whatever it made of it, every tensor is inside the file.
+        if found then
+          for _, entry in found.entries do
+            expect(entry.offset >= 0 and entry.offset + entry.bytes <= size).toBe(true)
+          end
+        else
+          expect(type(wrong)).toBe 'string'
+        end
+      end
+
+      buffer.writeu8(bytes, at, before)
+    end
+  end)
+
+  suite.it('says what is wrong, and where', function()
+    expect(problem(buffer.fromstring 'GGML    ')).toBe 'not a GGUF file: it doesn\'t start with GGUF'
+    expect(problem(buffer.fromstring 'GGUF')).toBe(
+      'the version at byte 4 takes 4 bytes, past the end of the file'
+    )
+    local old = fixture.writer()
+    old.raw 'GGUF'
+    old.u32(1)
+    expect(problem(old.finish())).toBe 'GGUF version 1: only 2 and 3 are read'
+
+    local many = fixture.writer()
+    many.raw 'GGUF'
+    many.u32(3)
+    many.u64(2 ^ 40)
+    many.u64(0)
+    expect(problem(many.finish())).toBe '1099511627776 tensors: at most 65536 are read'
+
+    local huge = fixture.writer()
+    huge.raw 'GGUF'
+    huge.u32(3)
+    huge.raw(string.rep('\255', 8))
+    expect(problem(huge.finish())).toBe 'the number of tensors at byte 8 is past 2^53'
+  end)
+
+  suite.it('refuses what an array may not be', function()
+    local function array(kind: number, length: number): fixture.Key
+      return {
+        name = 'list',
+        write = function(to)
+          to.u32(9)
+          to.u32(kind)
+          to.u64(length)
+        end,
+      }
+    end
+
+    expect(refused({ array(0, 2 ^ 30) }, {})).toBe(
+      'list at byte 52 takes the file\'s arrays past 4194304 elements'
+    )
+    expect(refused({ array(77, 1) }, {})).toBe 'list\'s element at byte 52 has type 77, which GGUF doesn\'t have'
+    local nested: fixture.Key = {
+      name = 'list',
+      write = function(to)
+        for _ = 1, 8 do
+          to.u32(9)
+        end
+      end,
+    }
+
+    expect(#refused({ nested }, {}) > 0).toBe(true)
+    local deep: fixture.Key = {
+      name = 'list',
+      write = function(to)
+        to.u32(9)
+        for _ = 1, 5 do
+          to.u32(9)
+          to.u64(1)
+        end
+      end,
+    }
+
+    expect(string.find(refused({ deep }, {}), 'is an array inside 4 others', 1, true) ~= nil).toBe(true)
+  end)
+
+  suite.it('refuses a tensor no kernel reads, by name', function()
+    local function one(kind: number, dimensions: { number }, offset: number): string
+      return refused({}, { { name = 'weights', dimensions = dimensions, kind = kind, offset = offset } })
+    end
+
+    expect(one(3, { 32 }, 0)).toBe 'tensor weights is q4_1, which no kernel reads'
+    expect(one(99, { 32 }, 0)).toBe 'tensor weights is type 99, which no kernel reads'
+    expect(one(2, { 33 }, 0)).toBe 'tensor weights has rows of 33, which aren\'t whole q4_0 blocks of 32'
+    expect(one(0, { 4 }, 8)).toBe 'tensor weights starts at 8, which isn\'t a multiple of 32'
+    expect(one(0, { 1, 1, 1, 1, 1 }, 0)).toBe 'tensor weights has 5 dimensions: 1 to 4 are read'
+    expect(one(0, { 0 }, 0)).toBe 'tensor weights has a dimension of 0, or more elements than any file'
+    expect(string.find(one(0, { 4096 }, 0), 'past the end of the file', 1, true) ~= nil).toBe(true)
+    expect(refused({}, { Tensors[1], Tensors[1] })).toBe 'tensor matrix is there twice'
+    expect(refused({ Keys[1], Keys[1] }, {})).toBe 'metadata key general.architecture is there twice'
+    expect(refused({ fixture.number('general.alignment', 12) }, {})).toBe(
+      'general.alignment is 12: a multiple of 8, at most 1048576, was expected'
+    )
+  end)
+end)
+
+return suite

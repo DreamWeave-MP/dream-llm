@@ -1,0 +1,8 @@
+# Packed output and local test/work data.
+*.jpk
+/target/
+/.jess/
+
+# Model weights are never committed.
+*.gguf
+*.safetensors

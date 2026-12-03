@@ -1,0 +1,193 @@
+--!strict
+-- A conversation with a model: what its cache holds, and the loop that adds to it. Nothing here
+-- waits on the GPU: a frame calls `poll`, which starts a run if none is on its way and collects one
+-- that has come. A token is handed to a callback the frame it arrives, since a frame's own code is
+-- already where it would be drawn and no other part of the application is owed it.
+--
+-- A session is its runtime's, and goes with it: an application that restarts makes another, and
+-- gives it the ids again if it kept them.
+local makeSampler = require './sampler'
+local tensor = require '@jess/tensor'
+
+--- Why a generation ended: `stop`, an id that ends a text; `length`, as many as were asked for;
+--- `full`, no room left in the cache; or `cancelled`.
+export type Reason = 'stop' | 'length' | 'full' | 'cancelled'
+
+export type Request = {
+  --- The ids to read before the first new one.
+  ids: { number },
+  --- The most new ids: as many as there is room for by default.
+  most: number?,
+  --- Ids that end a text. The one that ends it isn't handed on.
+  stops: { number }?,
+  sampling: makeSampler.Options?,
+  --- Called with each new id.
+  token: ((id: number) -> ())?,
+  --- Called once, when it ends.
+  done: ((reason: Reason) -> ())?,
+}
+
+export type Generation = {
+  --- Moves the generation on and says whether it is still going. Never waits.
+  poll: (self: Generation) -> boolean,
+  --- Ends it. A run on its way is left to finish, and what it read is in the cache.
+  cancel: (self: Generation) -> (),
+  --- The new ids so far, and why it ended, once it has.
+  ids: { number },
+  reason: Reason?,
+}
+
+export type Session = {
+  --- The ids the cache holds, in order. A generation's last id isn't among them until the next
+  --- one reads it.
+  held: { number },
+  capacity: number,
+  --- Starts a generation that goes on from what the cache holds, or says why it can't.
+  generate: (self: Session, request: Request) -> (Generation?, string?),
+  --- Forgets the ids from `count` on.
+  keep: (self: Session, count: number) -> (),
+  model: tensor.Model,
+}
+
+local function session(compiled: tensor.Model, positions: number, capacity: number): Session
+  local held: { number } = {}
+  local running: Generation?
+
+  local function generate(request: Request): (Generation?, string?)
+    if running and not running.reason then
+      return nil, 'another generation is going'
+    end
+
+    local count = #request.ids
+    if count == 0 then
+      return nil, 'there are no ids to read'
+    end
+
+    if #held + count > capacity then
+      return nil, `{count} ids after {#held} are more than the {capacity} the cache holds`
+    end
+
+    local sampler = makeSampler(request.sampling)
+    local most = request.most or math.huge
+    local stops: { [number]: boolean } = {}
+    for _, id in request.stops or {} do
+      stops[id] = true
+    end
+
+    local seen: { [number]: boolean } = {}
+    for _, id in held do
+      seen[id] = true
+    end
+
+    for _, id in request.ids do
+      seen[id] = true
+    end
+
+    local waiting = table.clone(request.ids)
+    local reading: GpuRead?
+    local generation: Generation
+
+    local function finish(reason: Reason)
+      generation.reason = reason
+      local done = request.done
+      if done then
+        done(reason)
+      end
+    end
+
+    --- Starts a run over what is waiting, as much as one takes.
+    local function start()
+      local taken = math.min(#waiting, positions)
+      local now = table.move(waiting, 1, taken, 1, {})
+      waiting = table.move(waiting, taken + 1, #waiting, 1, {})
+      compiled:run(now, #held)
+      table.move(now, 1, taken, #held + 1, held)
+      reading = compiled:readLater 'best'
+    end
+
+    generation = {
+      ids = {},
+      reason = nil :: Reason?,
+      poll = function(_: Generation): boolean
+        if generation.reason then
+          return false
+        end
+
+        local now = reading
+        if not now then
+          start()
+          return true
+        end
+
+        local best = now:poll()
+        if not best then
+          return true
+        end
+
+        reading = nil
+        if #waiting > 0 then
+          start()
+          return true
+        end
+
+        local id = sampler:pick(best, seen)
+        if stops[id] then
+          finish 'stop'
+          return false
+        end
+
+        table.insert(generation.ids, id)
+        seen[id] = true
+        local token = request.token
+        if token then
+          token(id)
+        end
+
+        -- What the callback did may have ended it.
+        if generation.reason then
+          return false
+        end
+
+        if #generation.ids >= most then
+          finish 'length'
+          return false
+        end
+
+        if #held >= capacity then
+          finish 'full'
+          return false
+        end
+
+        waiting = { id }
+        start()
+        return true
+      end,
+      cancel = function(_: Generation)
+        if not generation.reason then
+          finish 'cancelled'
+        end
+      end,
+    }
+
+    running = generation
+    return generation, nil
+  end
+
+  return {
+    held = held,
+    capacity = capacity,
+    model = compiled,
+    generate = function(_, request) return generate(request) end,
+    keep = function(_, count)
+      if running and not running.reason then
+        error('@dream-llm: a generation is going: cancel it first')
+      end
+
+      for index = #held, math.max(count, 0) + 1, -1 do
+        table.remove(held, index)
+      end
+    end,
+  }
+end
+
+return session

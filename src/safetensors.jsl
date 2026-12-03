@@ -1,0 +1,138 @@
+--!strict
+-- Reads a safetensors file's header: a length, and that much JSON saying where each tensor is. As
+-- with GGUF, the file may be anything, and everything it says is checked before it is used.
+local file = require './file'
+local json = require '@jess/json'
+local source = require './source'
+local tensor = require '@jess/tensor'
+
+--- The most bytes a header may take, and tensors it may name.
+local Bounds = table.freeze { header = 16 * 2 ^ 20, tensors = 65536, dimensions = 4 }
+
+local Formats: { [string]: string } = { F32 = 'f32', F16 = 'f16' }
+
+local safetensors = {}
+
+safetensors.Bounds = Bounds
+
+local function whole(value: unknown): number?
+  if type(value) == 'number' and value >= 0 and value % 1 == 0 and value <= 2 ^ 53 then
+    return value
+  end
+
+  return nil
+end
+
+--- The entry `name` describes, or nil and what is wrong with it.
+local function entryOf(name: string, described: unknown, data: number, size: number): (file.Entry?, string?)
+  if type(described) ~= 'table' then
+    return nil, `tensor {name} isn't described by an object`
+  end
+
+  local fields = described :: { [string]: unknown }
+  local kind, shape, offsets = fields.dtype, fields.shape, fields.data_offsets
+  local format = if type(kind) == 'string' then Formats[kind] else nil
+  if not format then
+    return nil, `tensor {name} is {tostring(kind)}, which no kernel reads`
+  end
+
+  if type(shape) ~= 'table' or type(offsets) ~= 'table' then
+    return nil, `tensor {name} has no shape, or no data_offsets`
+  end
+
+  local sizes: { number } = {}
+  local elements = 1
+  for index, given in shape :: { unknown } do
+    local dimension = whole(given)
+    if not dimension or dimension < 1 or index > Bounds.dimensions then
+      return nil, `tensor {name}'s shape isn't 1 to {Bounds.dimensions} whole numbers of at least 1`
+    end
+
+    elements *= dimension
+    sizes[index] = dimension
+  end
+
+  if #sizes == 0 or elements > 2 ^ 48 then
+    return nil, `tensor {name}'s shape holds nothing, or more than any file`
+  end
+
+  local first, finish = whole((offsets :: { unknown })[1]), whole((offsets :: { unknown })[2])
+  if not first or not finish or finish < first or data + finish > size then
+    return nil, `tensor {name}'s data_offsets aren't a range inside the file's {size} bytes`
+  end
+
+  local bytes = tensor.bytes(format, sizes)
+  if finish - first ~= bytes then
+    return nil, `tensor {name} takes {bytes} bytes, and its data_offsets span {finish - first}`
+  end
+
+  -- What a word read from a GPU buffer needs.
+  if (data + first) % 4 ~= 0 then
+    return nil, `tensor {name} starts at byte {data + first}, which isn't a multiple of 4`
+  end
+
+  return { name = name, format = format, shape = sizes, offset = data + first, bytes = bytes }, nil
+end
+
+--- A file's tensors and metadata, or nil and what is wrong with it.
+function safetensors.read(from: source.Source): (file.File?, string?)
+  local lengths = from.read(0, 8)
+  if not lengths then
+    return nil, `{from.size} bytes is too few for a safetensors file`
+  end
+
+  local length = buffer.readu32(lengths, 0) + buffer.readu32(lengths, 4) * 2 ^ 32
+  if length > Bounds.header then
+    return nil, `the header takes {length} bytes: at most {Bounds.header} are read`
+  end
+
+  local header = from.read(8, length)
+  if not header then
+    return nil, `the header takes {length} bytes, past the end of the file, {from.size}`
+  end
+
+  local options: json.Options = { maxDepth = 8 }
+  -- json.decode throws on text that isn't JSON, or is nested deeper than it is told.
+  local read, decoded = pcall(json.decode, buffer.tostring(header), options)
+  if not read or type(decoded) ~= 'table' then
+    return nil, `the header isn't a JSON object: {tostring(decoded)}`
+  end
+
+  local entries: { file.Entry } = {}
+  local named: { [string]: file.Entry } = {}
+  local metadata: { [string]: file.Value } = {}
+  for name, described in decoded :: { [unknown]: unknown } do
+    if type(name) ~= 'string' then
+      return nil, 'the header isn\'t a JSON object'
+    end
+
+    if name == '__metadata__' then
+      if type(described) == 'table' then
+        for key, text in described :: { [unknown]: unknown } do
+          if type(key) == 'string' and type(text) == 'string' then
+            metadata[key] = text
+          end
+        end
+      end
+
+      continue
+    end
+
+    local entry, wrong = entryOf(name, described, 8 + length, from.size)
+    if not entry then
+      return nil, wrong
+    end
+
+    if #entries >= Bounds.tensors then
+      return nil, `more than {Bounds.tensors} tensors`
+    end
+
+    table.insert(entries, entry)
+    named[name] = entry
+  end
+
+  table.sort(entries, function(left: file.Entry, right: file.Entry) return left.offset < right.offset end)
+  return { format = 'safetensors', entries = entries, named = named, metadata = metadata }, nil
+end
+
+return table.freeze(safetensors)

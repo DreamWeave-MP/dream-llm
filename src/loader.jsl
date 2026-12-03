@@ -1,0 +1,117 @@
+--!strict
+-- A file's tensors on the GPU. Matrices are read where they lie: a run of the file goes into each
+-- buffer as it is, on the device's loading thread, and a tensor is a range of one. A vector is bound
+-- whole, so it is loaded by itself to where a binding may start. No weight is ever in Luau.
+local file = require './file'
+local tensor = require '@jess/tensor'
+
+--- Tensors being loaded. They may be named in a graph at once, and used once `poll` says they are
+--- there, which never waits.
+export type Loading = {
+  tensors: { [string]: tensor.Tensor },
+  --- The bytes of all of them, and of those that are there.
+  bytes: number,
+  loaded: (self: Loading) -> number,
+  poll: (self: Loading) -> boolean,
+  wait: (self: Loading) -> (),
+}
+
+local loader = {}
+
+--- The most one buffer holds, unless a tensor is larger.
+local Block = 256 * 2 ^ 20
+
+--- Where in the file a buffer's bytes begin: a multiple of this, so a tensor in it keeps its place
+--- in a word.
+local Step = 4
+
+--- Starts loading the entries of the file at `path`.
+function loader.load(
+  engine: tensor.Engine,
+  path: string,
+  entries: { file.Entry },
+  block: number?
+): (Loading?, string?)
+  local device = engine.device
+  local most = math.min(block or Block, device.limits.bufferSize)
+  local arena = engine:arena(2 ^ 20)
+  local tensors: { [string]: tensor.Tensor } = {}
+  local loads: { GpuLoad } = {}
+  local matrices: { file.Entry } = {}
+  local total = 0
+
+  for _, entry in entries do
+    if #entry.shape > 1 then
+      table.insert(matrices, entry)
+      continue
+    end
+
+    if entry.format ~= 'f32' then
+      return nil, `{entry.name} is a vector of {entry.format}: only f32 ones are read`
+    end
+
+    local made = arena:tensor(entry.format, entry.shape)
+    table.insert(loads, made.buffer:writeFile(made.offset, path, entry.offset, entry.bytes))
+    tensors[entry.name] = made
+    total += entry.bytes
+  end
+
+  table.sort(matrices, function(left: file.Entry, right: file.Entry) return left.offset < right.offset end)
+  local index = 1
+  while index <= #matrices do
+    local first = matrices[index].offset - matrices[index].offset % Step
+    local finish = matrices[index].offset + matrices[index].bytes
+    local last = index
+    while last < #matrices and matrices[last + 1].offset + matrices[last + 1].bytes - first <= most do
+      last += 1
+      finish = math.max(finish, matrices[last].offset + matrices[last].bytes)
+    end
+
+    local size = finish - first
+    if size > device.limits.bufferSize then
+      local limit = device.limits.bufferSize
+      return nil, `{matrices[index].name} takes {size} bytes: the device's buffers hold {limit}`
+    end
+
+    local target = device:buffer(math.ceil(size / 16) * 16, 'storage')
+    -- What is past the last whole word is padding the file may not have.
+    table.insert(loads, target:writeFile(0, path, first, size))
+    total += size
+    for number = index, last do
+      local entry = matrices[number]
+      tensors[entry.name] = tensor.view(target, entry.offset - first, entry.format, entry.shape)
+    end
+
+    index = last + 1
+  end
+
+  local result: Loading = {
+    tensors = tensors,
+    bytes = total,
+    loaded = function(_)
+      local sum = 0
+      for _, load in loads do
+        sum += load.loaded
+      end
+
+      return sum
+    end,
+    poll = function(_)
+      local done = true
+      for _, load in loads do
+        done = load:poll() and done
+      end
+
+      return done
+    end,
+    wait = function(_)
+      for _, load in loads do
+        load:wait()
+      end
+    end,
+  }
+
+  return result, nil
+end
+
+return table.freeze(loader)

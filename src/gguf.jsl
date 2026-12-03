@@ -1,0 +1,341 @@
+--!strict
+-- Reads a GGUF file's header: its metadata and where its tensors are. The file may be anything: every
+-- count, length, and offset is checked against the file, and against the bounds below, before it is
+-- used, and whatever is wrong is said with where it is.
+local file = require './file'
+local source = require './source'
+local tensor = require '@jess/tensor'
+
+--- The most a file may ask for: the header's bytes, its tensors and metadata keys, the elements of
+--- all its arrays, and how deep an array may be in another.
+local Bounds = table.freeze {
+  header = 64 * 2 ^ 20,
+  tensors = 65536,
+  keys = 65536,
+  elements = 4 * 2 ^ 20,
+  depth = 4,
+  dimensions = 4,
+}
+
+local Window = 2 ^ 20
+local Safe = 2 ^ 53
+
+--- ggml's numbers for the types the kernels read (ggml.h).
+local Formats: { [number]: string } = {
+  [0] = 'f32',
+  [1] = 'f16',
+  [2] = 'q4_0',
+  [8] = 'q8_0',
+  [12] = 'q4_K',
+  [14] = 'q6_K',
+}
+
+--- Its names for the others, to refuse them by.
+local Others: { [number]: string } = {
+  [3] = 'q4_1',
+  [6] = 'q5_0',
+  [7] = 'q5_1',
+  [9] = 'q8_1',
+  [10] = 'q2_K',
+  [11] = 'q3_K',
+  [13] = 'q5_K',
+  [15] = 'q8_K',
+  [24] = 'i8',
+  [25] = 'i16',
+  [26] = 'i32',
+  [27] = 'i64',
+  [28] = 'f64',
+  [30] = 'bf16',
+}
+
+local gguf = {}
+
+gguf.Bounds = Bounds
+
+--- A place in the header. After a `problem` it reads nothing more: zeros and empty strings.
+type Cursor = {
+  at: number,
+  problem: string?,
+  fail: (problem: string) -> (),
+  take: (length: number, what: string) -> (buffer, number),
+}
+
+local Empty = buffer.create(8)
+
+local function cursor(from: source.Source): Cursor
+  local held, first = Empty, 0
+  local length = 0
+  local most = math.min(from.size, Bounds.header)
+  local self: Cursor
+  self = {
+    at = 0,
+    problem = nil :: string?,
+    fail = function(problem: string)
+      self.problem = self.problem or problem
+    end,
+    take = function(count: number, what: string): (buffer, number)
+      if self.problem then
+        return Empty, 0
+      end
+
+      local at = self.at
+      if count > most - at then
+        local where = if most < from.size then `the {Bounds.header} bytes a header may take` else 'the end of the file'
+        self.fail(`{what} at byte {at} takes {count} bytes, past {where}`)
+        return Empty, 0
+      end
+
+      if at < first or at + count > first + length then
+        local size = math.min(math.max(count, Window), most - at)
+        local bytes = from.read(at, size)
+        if not bytes then
+          self.fail(`{what} at byte {at} can't be read`)
+          return Empty, 0
+        end
+
+        held, first, length = bytes, at, size
+      end
+
+      self.at = at + count
+      return held, at - first
+    end,
+  }
+
+  return self
+end
+
+local function u32(from: Cursor, what: string): number
+  local bytes, at = from.take(4, what)
+  return buffer.readu32(bytes, at)
+end
+
+--- A whole number a Luau number holds exactly.
+local function u64(from: Cursor, what: string): number
+  local where = from.at
+  local bytes, at = from.take(8, what)
+  local value = buffer.readu32(bytes, at) + buffer.readu32(bytes, at + 4) * 2 ^ 32
+  if value > Safe then
+    from.fail(`{what} at byte {where} is past 2^53`)
+    return 0
+  end
+
+  return value
+end
+
+local function text(from: Cursor, what: string): string
+  local length = u64(from, `{what}'s length`)
+  local bytes, at = from.take(length, what)
+  if from.problem then
+    return ''
+  end
+
+  return buffer.readstring(bytes, at, length)
+end
+
+type Reader = (from: Cursor, what: string) -> file.Value
+
+local Readers: { [number]: Reader } = {
+  [0] = function(from, what)
+    local bytes, at = from.take(1, what)
+    return buffer.readu8(bytes, at)
+  end,
+  [1] = function(from, what)
+    local bytes, at = from.take(1, what)
+    return buffer.readi8(bytes, at)
+  end,
+  [2] = function(from, what)
+    local bytes, at = from.take(2, what)
+    return buffer.readu16(bytes, at)
+  end,
+  [3] = function(from, what)
+    local bytes, at = from.take(2, what)
+    return buffer.readi16(bytes, at)
+  end,
+  [4] = u32,
+  [5] = function(from, what)
+    local bytes, at = from.take(4, what)
+    return buffer.readi32(bytes, at)
+  end,
+  [6] = function(from, what)
+    local bytes, at = from.take(4, what)
+    return buffer.readf32(bytes, at)
+  end,
+  [7] = function(from, what)
+    local bytes, at = from.take(1, what)
+    return buffer.readu8(bytes, at) ~= 0
+  end,
+  [8] = text,
+  [10] = function(from, what)
+    local bytes, at = from.take(8, what)
+    return buffer.readu32(bytes, at) + buffer.readu32(bytes, at + 4) * 2 ^ 32
+  end,
+  [11] = function(from, what)
+    local bytes, at = from.take(8, what)
+    return buffer.readu32(bytes, at) + buffer.readi32(bytes, at + 4) * 2 ^ 32
+  end,
+  [12] = function(from, what)
+    local bytes, at = from.take(8, what)
+    return buffer.readf64(bytes, at)
+  end,
+}
+
+local ArrayKind = 9
+
+type Count = { elements: number }
+
+local function value(from: Cursor, kind: number, what: string, depth: number, count: Count): file.Value
+  local read = Readers[kind]
+  if read then
+    return read(from, what)
+  end
+
+  if kind ~= ArrayKind then
+    from.fail(`{what} at byte {from.at} has type {kind}, which GGUF doesn't have`)
+    return 0
+  end
+
+  if depth >= Bounds.depth then
+    from.fail(`{what} at byte {from.at} is an array inside {Bounds.depth} others`)
+    return 0
+  end
+
+  local inner = u32(from, `{what}'s type`)
+  local length = u64(from, `{what}'s length`)
+  count.elements += length
+  if count.elements > Bounds.elements then
+    from.fail(`{what} at byte {from.at} takes the file's arrays past {Bounds.elements} elements`)
+    return 0
+  end
+
+  local values: { file.Value } = {}
+  local element = `{what}'s element`
+  for index = 1, length do
+    values[index] = value(from, inner, element, depth + 1, count)
+    if from.problem then
+      break
+    end
+  end
+
+  return values
+end
+
+--- A file's tensors and metadata, or nil and what is wrong with it.
+function gguf.read(from: source.Source): (file.File?, string?)
+  local place = cursor(from)
+  local magic, start = place.take(4, 'the magic number')
+  if not place.problem and buffer.readstring(magic, start, 4) ~= 'GGUF' then
+    place.fail 'not a GGUF file: it doesn\'t start with GGUF'
+  end
+
+  local version = u32(place, 'the version')
+  if not place.problem and version ~= 2 and version ~= 3 then
+    place.fail(`GGUF version {version}: only 2 and 3 are read`)
+  end
+
+  local tensors = u64(place, 'the number of tensors')
+  local keys = u64(place, 'the number of metadata keys')
+  if tensors > Bounds.tensors then
+    place.fail(`{tensors} tensors: at most {Bounds.tensors} are read`)
+  elseif keys > Bounds.keys then
+    place.fail(`{keys} metadata keys: at most {Bounds.keys} are read`)
+  end
+
+  if place.problem then
+    return nil, place.problem
+  end
+
+  local metadata: { [string]: file.Value } = {}
+  local count: Count = { elements = 0 }
+  for number = 1, keys do
+    local key = text(place, `metadata key {number}`)
+    local kind = u32(place, `{key}'s type`)
+    local read = value(place, kind, key, 0, count)
+    if place.problem then
+      return nil, place.problem
+    end
+
+    if metadata[key] ~= nil then
+      return nil, `metadata key {key} is there twice`
+    end
+
+    metadata[key] = read
+  end
+
+  local alignment = metadata['general.alignment'] or 32
+  if type(alignment) ~= 'number' or alignment < 8 or alignment % 8 ~= 0 or alignment > 2 ^ 20 then
+    return nil, `general.alignment is {tostring(alignment)}: a multiple of 8, at most {2 ^ 20}, was expected`
+  end
+
+  local entries: { file.Entry } = {}
+  local named: { [string]: file.Entry } = {}
+  for number = 1, tensors do
+    local name = text(place, `tensor {number}'s name`)
+    local dimensions = u32(place, `{name}'s number of dimensions`)
+    if not place.problem and (dimensions < 1 or dimensions > Bounds.dimensions) then
+      place.fail(`tensor {name} has {dimensions} dimensions: 1 to {Bounds.dimensions} are read`)
+    end
+
+    if place.problem then
+      return nil, place.problem
+    end
+
+    local shape: { number } = {}
+    local elements = 1
+    for dimension = dimensions, 1, -1 do
+      local size = u64(place, `{name}'s size`)
+      elements *= size
+      shape[dimension] = size
+      if not place.problem and (size < 1 or elements > Safe) then
+        place.fail(`tensor {name} has a dimension of {size}, or more elements than any file`)
+      end
+    end
+
+    local kind = u32(place, `{name}'s type`)
+    local offset = u64(place, `{name}'s offset`)
+    if place.problem then
+      return nil, place.problem
+    end
+
+    local format = Formats[kind]
+    if not format then
+      return nil, `tensor {name} is {Others[kind] or `type {kind}`}, which no kernel reads`
+    end
+
+    if named[name] then
+      return nil, `tensor {name} is there twice`
+    end
+
+    if offset % alignment ~= 0 then
+      return nil, `tensor {name} starts at {offset}, which isn't a multiple of {alignment}`
+    end
+
+    local block = tensor.formats.of(format).elements
+    if shape[dimensions] % block ~= 0 then
+      return nil, `tensor {name} has rows of {shape[dimensions]}, which aren't whole {format} blocks of {block}`
+    end
+
+    local entry: file.Entry = {
+      name = name,
+      format = format,
+      shape = shape,
+      offset = offset,
+      bytes = tensor.bytes(format, shape),
+    }
+
+    table.insert(entries, entry)
+    named[name] = entry
+  end
+
+  local data = math.ceil(place.at / alignment) * alignment
+  for _, entry in entries do
+    entry.offset += data
+    if entry.offset + entry.bytes > from.size then
+      local finish = entry.offset + entry.bytes
+      return nil, `tensor {entry.name} ends at byte {finish}, past the end of the file, {from.size}`
+    end
+  end
+
+  return { format = 'gguf', entries = entries, named = named, metadata = metadata }, nil
+end
+
+return table.freeze(gguf)

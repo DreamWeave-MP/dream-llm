@@ -1,0 +1,95 @@
+--!strict
+-- The tokenizer on a small vocabulary. The comparison with another implementation's ids over a real
+-- one needs a model file, so it isn't here.
+local tokenizer = require '../src/tokenizer'
+local file = require '../src/file'
+local test = require '@jess/test'
+
+local suite, expect = test.new(), test.expect
+
+local function metadata(): { [string]: file.Value }
+  local tokens: { file.Value }, kinds: { file.Value } = {}, {}
+  local extra = 256
+  for byte = 0, 255 do
+    local printable = byte >= 33 and byte <= 126 or byte >= 161 and byte <= 172 or byte >= 174
+    tokens[byte + 1] = utf8.char(if printable then byte else extra)
+    kinds[byte + 1] = 1
+    if not printable then
+      extra += 1
+    end
+  end
+
+  for _, token in { 'he', 'll', 'hell', 'hello', 'Ġw', '12' } do
+    table.insert(tokens, token)
+    table.insert(kinds, 1)
+  end
+
+  table.insert(tokens, '<|end|>')
+  table.insert(kinds, 3)
+  table.insert(tokens, '<tag>')
+  table.insert(kinds, 4)
+  return {
+    ['tokenizer.ggml.model'] = 'gpt2',
+    ['tokenizer.ggml.pre'] = 'smaug-bpe',
+    ['tokenizer.ggml.tokens'] = tokens,
+    ['tokenizer.ggml.token_type'] = kinds,
+    ['tokenizer.ggml.merges'] = { 'h e', 'l l', 'he ll', 'hell o', 'Ġ w', '1 2' },
+    ['tokenizer.ggml.eos_token_id'] = 262,
+  }
+end
+
+suite.describe('tokenizer', function()
+  local words = assert((tokenizer.read(metadata())))
+
+  suite.it('merges the pair that was merged first', function()
+    expect(words:encode 'hello').toEqual { 259 }
+    expect(words:encode 'hell').toEqual { 258 }
+    expect(words:encode 'hello w').toEqual { 259, 260 }
+  end)
+
+  suite.it('splits digits by threes and leaves the last space of a run to a word', function()
+    expect(words:encode '1212').toEqual { 261, 49, 50 }
+    expect(words:encode '  w').toEqual { 32, 260 }
+    expect(words:encode 'w  ').toEqual { 119, 32, 32 }
+    expect(words:encode '\n\n w').toEqual { 10, 10, 260 }
+  end)
+
+  suite.it('gives any text back', function()
+    for _, text in { '', 'héllo', '日本語 🎉', ' \t\r\n x', '\0\1\255', 'a\u{a0}b', '\u{3000}w' } do
+      expect(words:decode(words:encode(text))).toBe(text)
+    end
+  end)
+
+  suite.it('takes a control token only when told to, and one of the user\'s always', function()
+    expect(words:encode('<|end|>', true)).toEqual { 262 }
+    expect(#words:encode '<|end|>' > 1).toBe(true)
+    expect(words:encode 'w<tag>w').toEqual { 119, 263, 119 }
+    expect(words:decode { 262, 259 }).toBe 'hello'
+    expect(words:decode({ 262, 259 }, true)).toBe '<|end|>hello'
+    expect(words.ends).toBe(262)
+    expect(words.begins).toBe(nil)
+  end)
+
+  suite.it('refuses other tokenizers by name', function()
+    local function refused(key: string, value: file.Value?): string?
+      local changed = metadata()
+      changed[key] = value :: file.Value
+      local made, problem = tokenizer.read(changed)
+      expect(made).toBe(nil)
+      return problem
+    end
+
+    expect(refused('tokenizer.ggml.model', 'llama')).toBe 'the tokenizer is llama: only gpt2 is read'
+    expect(refused('tokenizer.ggml.pre', 'qwen2')).toBe(
+      'the pre-tokenizer is qwen2: only llama-bpe, llama3, llama-v3, and smaug-bpe are read'
+    )
+    expect(refused('tokenizer.ggml.merges', { 1, 2 })).toBe(
+      'tokenizer.ggml.tokens or tokenizer.ggml.merges isn\'t a list of strings'
+    )
+    expect(refused('tokenizer.ggml.token_type', { 1 })).toBe(
+      'tokenizer.ggml.token_type isn\'t a kind for each token'
+    )
+  end)
+end)
+
+return suite

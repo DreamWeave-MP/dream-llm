@@ -1,0 +1,117 @@
+--!strict
+-- Picks a token from the likeliest ones a run gives. The GPU finds them, so a token reads back a
+-- few hundred bytes and not the whole vocabulary: temperature, top-p, and the repetition penalty
+-- work on those candidates alone.
+
+export type Options = {
+  --- 0, the default, always takes the likeliest. Above it, the scores are divided by it.
+  temperature: number?,
+  --- Only the likeliest this many, and only as many as make up this much of the probability.
+  topK: number?,
+  topP: number?,
+  --- What a score above 0 of a token seen before is divided by, and one below it multiplied by.
+  repetition: number?,
+  --- What a seed picks, it picks again on the same device.
+  seed: number?,
+}
+
+export type Sampler = {
+  --- The token of `candidates`, pairs of an index and the bits of its score, `seen` before or not.
+  pick: (self: Sampler, candidates: buffer, seen: { [number]: boolean }) -> number,
+}
+
+local Nowhere = 0xffffffff
+
+--- xorshift32 (Marsaglia, "Xorshift RNGs"): a number from 0 up to but not 1 each call.
+local function random(seed: number): () -> number
+  local state = bit32.bor(seed, 0)
+  if state == 0 then
+    state = 0x9e3779b9
+  end
+
+  return function()
+    state = bit32.bxor(state, bit32.lshift(state, 13))
+    state = bit32.bxor(state, bit32.rshift(state, 17))
+    state = bit32.bxor(state, bit32.lshift(state, 5))
+    return state / 2 ^ 32
+  end
+end
+
+type Candidate = { id: number, score: number }
+
+local function sampler(options: Options?): Sampler
+  local given: Options = options or {}
+  local temperature, topP = given.temperature or 0, given.topP or 1
+  local repetition, topK = given.repetition or 1, given.topK or math.huge
+  if not (temperature >= 0) or not (topP > 0) or not (repetition > 0) or not (topK >= 1) then
+    error('@dream-llm: a temperature is at least 0, top-k at least 1, and the others above 0')
+  end
+
+  local nextNumber = random(given.seed or 0)
+  return {
+    pick = function(_, candidates, seen)
+      local found: { Candidate } = {}
+      for at = 0, buffer.len(candidates) - 8, 8 do
+        local id = buffer.readu32(candidates, at)
+        if id == Nowhere then
+          break
+        end
+
+        local score = buffer.readf32(candidates, at + 4)
+        if seen[id] then
+          score = if score > 0 then score / repetition else score * repetition
+        end
+
+        table.insert(found, { id = id, score = score })
+      end
+
+      -- The first of equals stays first, as the GPU has it.
+      table.sort(found, function(left: Candidate, right: Candidate)
+        if left.score == right.score then
+          return left.id < right.id
+        end
+
+        return left.score > right.score
+      end)
+
+      local first = found[1]
+      if not first then
+        error('@dream-llm: a run gave no candidates')
+      end
+
+      if temperature == 0 then
+        return first.id
+      end
+
+      local count = math.min(#found, topK)
+      local weights: { number } = {}
+      local sum = 0
+      for index = 1, count do
+        local weight = math.exp((found[index].score - first.score) / temperature)
+        weights[index] = weight
+        sum += weight
+      end
+
+      local kept, taken = 0, 0
+      for index = 1, count do
+        kept += weights[index]
+        taken = index
+        if kept >= topP * sum then
+          break
+        end
+      end
+
+      local at = nextNumber() * kept
+      for index = 1, taken do
+        at -= weights[index]
+        if at < 0 then
+          return found[index].id
+        end
+      end
+
+      return found[taken].id
+    end,
+  }
+end
+
+return sampler

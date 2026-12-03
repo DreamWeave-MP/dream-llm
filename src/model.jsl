@@ -1,0 +1,246 @@
+--!strict
+-- The graph of a Llama-style transformer from a file's metadata and tensors. The architectures
+-- built are `llama` and `smollm3`, which differ in that smollm3 turns no query or key in every
+-- fourth layer (llama.cpp's smollm3.cpp, `n_no_rope_layer_step`).
+local file = require './file'
+local tensor = require '@jess/tensor'
+
+export type Config = {
+  architecture: string,
+  layers: number,
+  width: number,
+  hidden: number,
+  heads: number,
+  keyHeads: number,
+  dimensions: number,
+  vocabulary: number,
+  base: number,
+  epsilon: number,
+  --- The positions it was trained on.
+  context: number,
+  --- Every this many layers, one isn't turned; 0 for none.
+  unturned: number,
+}
+
+export type Options = {
+  --- The positions the cache holds, 2048 by default or what the model was trained on if that is
+  --- less, and the most a run takes, 32 by default.
+  capacity: number?,
+  positions: number?,
+  --- How many of the likeliest tokens each run gives: 64 by default.
+  candidates: number?,
+  --- Keeps every logit for reading too.
+  logits: boolean?,
+}
+
+local Architectures: { [string]: { unturned: number } } = {
+  llama = { unturned = 0 },
+  smollm3 = { unturned = 4 },
+}
+
+--- The most a file may say of itself before the graph is refused: what any model this reads has.
+local Most: { [string]: number } = {
+  layers = 512,
+  width = 65536,
+  hidden = 2 ^ 20,
+  heads = 1024,
+  keyHeads = 1024,
+  dimensions = 4096,
+  context = 2 ^ 24,
+}
+
+local model = {}
+
+--- What a file says of its model, or nil and what it doesn't.
+function model.config(given: file.File): (Config?, string?)
+  local metadata = given.metadata
+  local architecture = metadata['general.architecture']
+  local known = if type(architecture) == 'string' then Architectures[architecture] else nil
+  if not known then
+    return nil, `the architecture is {tostring(architecture)}: only llama and smollm3 are built`
+  end
+
+  local problem: string?
+  local function number(key: string, default: number?): number
+    local found = metadata[`{architecture}.{key}`]
+    if found == nil and default then
+      return default
+    end
+
+    if type(found) ~= 'number' or not (found > 0) or found == math.huge then
+      problem = problem or `{architecture}.{key} is {tostring(found)}: a number above 0 was expected`
+      return 1
+    end
+
+    return found
+  end
+
+  local embedding = given.named['token_embd.weight']
+  if not embedding or #embedding.shape ~= 2 then
+    return nil, 'there is no matrix token_embd.weight'
+  end
+
+  local heads = number 'attention.head_count'
+  local width = number 'embedding_length'
+  local config: Config = {
+    architecture = tostring(architecture),
+    layers = number 'block_count',
+    width = width,
+    hidden = number 'feed_forward_length',
+    heads = heads,
+    keyHeads = number('attention.head_count_kv', heads),
+    dimensions = number('rope.dimension_count', width / heads),
+    vocabulary = embedding.shape[1],
+    base = number('rope.freq_base', 10000),
+    epsilon = number 'attention.layer_norm_rms_epsilon',
+    context = number 'context_length',
+    unturned = known.unturned,
+  }
+
+  if problem then
+    return nil, problem
+  end
+
+  local sizes = config :: { [string]: unknown }
+  for name, most in Most do
+    local size = sizes[name]
+    if type(size) ~= 'number' or size % 1 ~= 0 or size > most then
+      return nil, `its {name} is {tostring(size)}: a whole number up to {most} was expected`
+    end
+  end
+
+  if config.heads * config.dimensions ~= width or config.heads % config.keyHeads ~= 0 then
+    return nil, `{heads} heads of {config.dimensions}, {config.keyHeads} of keys, don't make a width of {width}`
+  end
+
+  local scaling = metadata[`{architecture}.rope.scaling.type`]
+  if (scaling ~= nil and scaling ~= 'none') or given.named['rope_freqs.weight'] then
+    return nil, 'its rotary positions are scaled, which isn\'t built'
+  end
+
+  return config, nil
+end
+
+--- The graph of a file's model, over tensors that may still be loading, or nil and what the file
+--- doesn't have. Its kept values are `best` and, if asked for, `logits`.
+function model.graph(
+  engine: tensor.Engine,
+  config: Config,
+  tensors: { [string]: tensor.Tensor },
+  options: Options?
+): (tensor.Graph?, string?)
+  local given: Options = options or {}
+  local capacity = math.min(given.capacity or 2048, config.context)
+  local positions = math.min(given.positions or 32, capacity)
+  local missing: string?
+  local function weights(name: string, shape: { number }): tensor.Tensor?
+    local found = tensors[`{name}.weight`]
+    if not found then
+      missing = missing or `there is no tensor {name}.weight`
+      return nil
+    end
+
+    if table.concat(found.shape, '×') ~= table.concat(shape, '×') then
+      local expected = table.concat(shape, '×')
+      missing = missing or `{name}.weight is {table.concat(found.shape, '×')}: {expected} was expected`
+      return nil
+    end
+
+    return found
+  end
+
+  local width, hidden = config.width, config.hidden
+  local shared = config.keyHeads * config.dimensions
+  type Layer = {
+    attentionNorm: tensor.Tensor,
+    query: tensor.Tensor,
+    key: tensor.Tensor,
+    value: tensor.Tensor,
+    output: tensor.Tensor,
+    hiddenNorm: tensor.Tensor,
+    gate: tensor.Tensor,
+    up: tensor.Tensor,
+    down: tensor.Tensor,
+  }
+
+  local embedding = weights('token_embd', { config.vocabulary, width })
+  local norm = weights('output_norm', { width })
+  -- A model with no matrix of its own for its logits uses its embedding.
+  local head = if tensors['output.weight'] then weights('output', { config.vocabulary, width }) else embedding
+  local layers: { Layer } = {}
+  for index = 0, config.layers - 1 do
+    local at = `blk.{index}`
+    local attentionNorm = weights(`{at}.attn_norm`, { width })
+    local query = weights(`{at}.attn_q`, { width, width })
+    local key = weights(`{at}.attn_k`, { shared, width })
+    local value = weights(`{at}.attn_v`, { shared, width })
+    local output = weights(`{at}.attn_output`, { width, width })
+    local hiddenNorm = weights(`{at}.ffn_norm`, { width })
+    local gate = weights(`{at}.ffn_gate`, { hidden, width })
+    local up = weights(`{at}.ffn_up`, { hidden, width })
+    local down = weights(`{at}.ffn_down`, { width, hidden })
+    if
+      not (attentionNorm and query and key and value and output and hiddenNorm and gate and up and down)
+    then
+      return nil, missing
+    end
+
+    table.insert(layers, {
+      attentionNorm = attentionNorm,
+      query = query,
+      key = key,
+      value = value,
+      output = output,
+      hiddenNorm = hiddenNorm,
+      gate = gate,
+      up = up,
+      down = down,
+    })
+  end
+
+  if not embedding or not norm or not head then
+    return nil, missing
+  end
+
+  local graph = engine:graph { name = config.architecture, positions = positions, capacity = capacity }
+  local state = graph:lookup('embedding', embedding)
+  for index, layer in layers do
+    local function name(part: string): string return `layer {index - 1} {part}` end
+
+    local normal = graph:norm(name 'attention norm', state, layer.attentionNorm, config.epsilon)
+    local turned = config.unturned == 0 or index % config.unturned ~= 0
+    local seen = graph:attention(
+      name 'attention',
+      graph:multiply(name 'query', normal, layer.query),
+      graph:multiply(name 'key', normal, layer.key),
+      graph:multiply(name 'value', normal, layer.value),
+      {
+        heads = config.heads,
+        sharing = config.heads // config.keyHeads,
+        dimensions = config.dimensions,
+        base = if turned then config.base else nil,
+      }
+    )
+
+    local told = graph:multiply(name 'output', seen, layer.output)
+    state = graph:chain(name 'attention sum', { state, told }, { { 'add', 2 } })
+    local inner = graph:norm(name 'hidden norm', state, layer.hiddenNorm, config.epsilon)
+    local gate = graph:multiply(name 'gate', inner, layer.gate)
+    local up = graph:multiply(name 'up', inner, layer.up)
+    local product = graph:chain(name 'hidden', { gate, up }, { { 'silu' }, { 'multiply', 2 } })
+    local down = graph:multiply(name 'down', product, layer.down)
+    state = graph:chain(name 'hidden sum', { state, down }, { { 'add', 2 } })
+  end
+
+  local last = graph:norm('norm', graph:last('last', state), norm, config.epsilon)
+  local logits = graph:multiply('logits', last, head)
+  local candidates = math.min(given.candidates or 64, config.vocabulary)
+  graph:keep(graph:top('best', logits, candidates))
+  if given.logits then
+    graph:keep(logits)
+  end
+
+  return graph, nil
+end
+
+return table.freeze(model)
