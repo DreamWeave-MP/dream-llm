@@ -11,7 +11,7 @@ export type Tokenizer = {
   --- The id a text starts with and the one that ends it, if the file says.
   begins: number?,
   ends: number?,
-  --- Whether the file says a text starts with `begins`.
+  --- Whether a text starts with `begins`.
   addBegins: boolean,
   --- The ids of `text`. With `special`, a control token's own text in it is that token.
   encode: (self: Tokenizer, text: string, special: boolean?) -> { number },
@@ -32,6 +32,10 @@ local Splits: { [string]: string } = {
   ['llama-v3'] = Llama,
   ['smaug-bpe'] = Llama,
 }
+
+--- The splits whose models take a piece that is a token whole, whatever the merges make of it, and
+--- start a text with their first token unless the file says otherwise, as llama.cpp has them.
+local Whole: { [string]: boolean } = { ['llama-bpe'] = true, ['llama3'] = true, ['llama-v3'] = true }
 
 --- GGUF's kinds of token that are whole in a text.
 local Control, UserDefined = 3, 4
@@ -213,6 +217,7 @@ function tokenizer.read(metadata: { [string]: file.Value }): (Tokenizer?, string
     ranks[merge] = index
   end
 
+  local wholePieces = Whole[tostring(split)] == true
   local pieces, spacesOnly = bytes.regex(pattern), bytes.regex [[^\s+$]]
   -- The longest of the whole tokens that start at a place wins.
   table.sort(whole, function(left: string, right: string)
@@ -258,6 +263,11 @@ function tokenizer.read(metadata: { [string]: file.Value }): (Tokenizer?, string
     for index = 1, count do
       symbols[index] = Characters[string.byte(piece, index)]
       before[index], after[index] = index - 1, index + 1
+    end
+
+    local only = if wholePieces then ids[table.concat(symbols)] else nil
+    if only then
+      return { only }
     end
 
     local heap: { Pair } = {}
@@ -407,11 +417,12 @@ function tokenizer.read(metadata: { [string]: file.Value }): (Tokenizer?, string
     return if type(found) == 'number' and tokens[found + 1] then found else nil
   end
 
+  local addBegins = metadata['tokenizer.ggml.add_bos_token']
   return {
     size = #tokens,
     begins = id 'tokenizer.ggml.bos_token_id',
     ends = id 'tokenizer.ggml.eos_token_id',
-    addBegins = metadata['tokenizer.ggml.add_bos_token'] == true,
+    addBegins = if type(addBegins) == 'boolean' then addBegins else wholePieces,
     encode = function(_, text, special) return encode(text, special) end,
     decode = function(_, given, special)
       local written: { string } = {}

@@ -152,6 +152,27 @@ suite.describe('tokenizer', function()
     expect(words.begins).toBe(nil)
   end)
 
+  suite.it('takes a whole piece that is a token, and starts a text, where the split does', function()
+    local function read(split: string, adds: boolean?): tokenizer.Tokenizer
+      local changed = metadata()
+      changed['tokenizer.ggml.pre'] = split
+      changed['tokenizer.ggml.merges'] = {}
+      changed['tokenizer.ggml.add_bos_token'] = adds :: file.Value
+      return assert((tokenizer.read(changed)))
+    end
+
+    for _, split in { 'llama-bpe', 'llama3', 'llama-v3' } do
+      expect(read(split):encode 'hello').toEqual { 259 }
+      expect(read(split):encode 'hello w').toEqual { 259, 260 }
+      expect(read(split).addBegins).toBe(true)
+      expect(read(split, false).addBegins).toBe(false)
+    end
+
+    expect(#read('smaug-bpe'):encode 'hello').toBe(5)
+    expect(read('smaug-bpe').addBegins).toBe(false)
+    expect(read('smaug-bpe', true).addBegins).toBe(true)
+  end)
+
   suite.it('refuses other tokenizers by name', function()
     local function refused(key: string, value: file.Value?): string?
       local changed = metadata()
