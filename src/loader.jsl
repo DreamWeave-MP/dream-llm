@@ -16,6 +16,11 @@ export type Loading = {
   wait: (self: Loading) -> (),
 }
 
+--- The loads the device is asked for at once: it runs one after another, and refuses past 64.
+local Waiting = 16
+
+type Part = { target: GpuBuffer, at: number, from: number, size: number }
+
 local loader = {}
 
 --- The most one buffer holds, unless a tensor is larger.
@@ -36,7 +41,7 @@ function loader.load(
   local most = math.min(block or Block, device.limits.bufferSize)
   local arena = engine:arena(2 ^ 20)
   local tensors: { [string]: tensor.Tensor } = {}
-  local loads: { GpuLoad } = {}
+  local parts: { Part } = {}
   local matrices: { file.Entry } = {}
   local total = 0
 
@@ -51,7 +56,7 @@ function loader.load(
     end
 
     local made = arena:tensor(entry.format, entry.shape)
-    table.insert(loads, made.buffer:writeFile(made.offset, path, entry.offset, entry.bytes))
+    table.insert(parts, { target = made.buffer, at = made.offset, from = entry.offset, size = entry.bytes })
     tensors[entry.name] = made
     total += entry.bytes
   end
@@ -75,7 +80,7 @@ function loader.load(
 
     local target = device:buffer(math.ceil(size / 16) * 16, 'storage')
     -- What is past the last whole word is padding the file may not have.
-    table.insert(loads, target:writeFile(0, path, first, size))
+    table.insert(parts, { target = target, at = 0, from = first, size = size })
     total += size
     for number = index, last do
       local entry = matrices[number]
@@ -85,28 +90,44 @@ function loader.load(
     index = last + 1
   end
 
+  local going: { GpuLoad } = {}
+  local started, finished = 0, 0
+
+  --- Drops the loads that are done and starts as many more.
+  local function advance()
+    while going[1] and going[1]:poll() do
+      finished += parts[started - #going + 1].size
+      table.remove(going, 1)
+    end
+
+    while #going < Waiting and started < #parts do
+      local part = parts[started + 1]
+      table.insert(going, part.target:writeFile(part.at, path, part.from, part.size))
+      started += 1
+    end
+  end
+
+  advance()
   local result: Loading = {
     tensors = tensors,
     bytes = total,
     loaded = function(_)
-      local sum = 0
-      for _, load in loads do
+      local sum = finished
+      for _, load in going do
         sum += load.loaded
       end
 
       return sum
     end,
     poll = function(_)
-      local done = true
-      for _, load in loads do
-        done = load:poll() and done
-      end
-
-      return done
+      advance()
+      return #going == 0
     end,
     wait = function(_)
-      for _, load in loads do
-        load:wait()
+      advance()
+      while going[1] do
+        going[1]:wait()
+        advance()
       end
     end,
   }
