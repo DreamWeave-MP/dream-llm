@@ -255,7 +255,13 @@ function gguf.read(from: source.Source): (file.File?, string?)
   for number = 1, keys do
     local key = text(place, `metadata key {number}`, Bounds.key)
     -- What an error says of it. It goes into the name of every element.
-    local called = string.sub(key, 1, 128)
+    local length = math.min(#key, 128)
+    -- Whole characters: a byte that goes on from the one before it doesn't come first.
+    while length > 0 and bit32.band(string.byte(key, length + 1) or 0, 0xc0) == 0x80 do
+      length -= 1
+    end
+
+    local called = string.sub(key, 1, length)
     local kind = u32(place, `{called}'s type`)
     local read = value(place, kind, called, 0, count)
     if place.problem then
