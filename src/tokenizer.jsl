@@ -36,8 +36,65 @@ local Splits: { [string]: string } = {
 --- GGUF's kinds of token that are whole in a text.
 local Control, UserDefined = 3, 4
 
---- How many pieces' ids are kept, so a word met again isn't merged again.
-local MostKept = 16384
+--- How many pieces' ids are kept, so a word met again isn't merged again, and how long one may be.
+local MostKept, LongestKept = 16384, 256
+
+--- The most bytes of tokens that are whole in a text, which are searched for at once.
+local MostWhole = 65536
+
+--- Two symbols beside each other that merge: the rank of it, where the left one is, and both.
+type Pair = { rank: number, at: number, left: string, right: string }
+
+local function earlier(one: Pair, other: Pair): boolean
+  if one.rank ~= other.rank then
+    return one.rank < other.rank
+  end
+
+  return one.at < other.at
+end
+
+--- A heap whose first is the pair to merge first.
+local function push(heap: { Pair }, pair: Pair)
+  local place = #heap + 1
+  while place > 1 do
+    local parent = place // 2
+    if not earlier(pair, heap[parent]) then
+      break
+    end
+
+    heap[place] = heap[parent]
+    place = parent
+  end
+
+  heap[place] = pair
+end
+
+local function pop(heap: { Pair }): Pair?
+  local first = heap[1]
+  local last = table.remove(heap)
+  local count = #heap
+  if not last or count == 0 then
+    return first
+  end
+
+  local place = 1
+  while place * 2 <= count do
+    local child = place * 2
+    if child < count and earlier(heap[child + 1], heap[child]) then
+      child += 1
+    end
+
+    if not earlier(heap[child], last) then
+      break
+    end
+
+    heap[place] = heap[child]
+    place = child
+  end
+
+  heap[place] = last
+  return first
+end
 
 local tokenizer = {}
 
@@ -120,8 +177,15 @@ function tokenizer.read(metadata: { [string]: file.Value }): (Tokenizer?, string
     return nil, 'tokenizer.ggml.token_type isn\'t a kind for each token'
   end
 
+  for index, token in tokens do
+    if not utf8.len(token) then
+      return nil, `token {index - 1} isn't UTF-8`
+    end
+  end
+
   local ids: { [string]: number } = {}
   local whole: { string } = {}
+  local wholeBytes = 0
   local control: { [number]: boolean } = {}
   local user: { [string]: boolean } = {}
   for index, token in tokens do
@@ -134,6 +198,14 @@ function tokenizer.read(metadata: { [string]: file.Value }): (Tokenizer?, string
       user[token] = true
       table.insert(whole, token)
     end
+  end
+
+  for _, token in whole do
+    wholeBytes += #token
+  end
+
+  if wholeBytes > MostWhole then
+    return nil, `its control and user tokens take {wholeBytes} bytes: at most {MostWhole} are read`
   end
 
   local ranks: { [string]: number } = {}
@@ -178,30 +250,57 @@ function tokenizer.read(metadata: { [string]: file.Value }): (Tokenizer?, string
       return kept
     end
 
-    local symbols: { string } = table.create(#piece, '')
-    for index = 1, #piece do
+    -- A symbol that was merged into the one before it is empty. The others are in a list, each
+    -- saying which comes before it and which after, 0 and past the end at the ends.
+    local count = #piece
+    local symbols: { string } = table.create(count, '')
+    local before, after: { number } = table.create(count, 0), table.create(count, 0)
+    for index = 1, count do
       symbols[index] = Characters[string.byte(piece, index)]
+      before[index], after[index] = index - 1, index + 1
     end
 
-    while #symbols > 1 do
-      local best, rank = 0, math.huge
-      for index = 1, #symbols - 1 do
-        local found = ranks[`{symbols[index]} {symbols[index + 1]}`]
-        if found and found < rank then
-          best, rank = index, found
+    local heap: { Pair } = {}
+    local function consider(at: number)
+      local left, right = symbols[at], symbols[after[at]]
+      local rank = if left and right then ranks[`{left} {right}`] else nil
+      if rank then
+        push(heap, { rank = rank, at = at, left = left, right = right })
+      end
+    end
+
+    for index = 1, count - 1 do
+      consider(index)
+    end
+
+    local pair = pop(heap)
+    while pair do
+      local at = pair.at
+      local other = after[at]
+      -- One of the two may have merged since.
+      if symbols[at] == pair.left and symbols[other] == pair.right then
+        symbols[at] ..= symbols[other]
+        symbols[other] = ''
+        after[at] = after[other]
+        if after[at] <= count then
+          before[after[at]] = at
+        end
+
+        consider(at)
+        if before[at] > 0 then
+          consider(before[at])
         end
       end
 
-      if best == 0 then
-        break
-      end
-
-      symbols[best] ..= symbols[best + 1]
-      table.remove(symbols, best + 1)
+      pair = pop(heap)
     end
 
     local result: { number } = {}
     for _, symbol in symbols do
+      if symbol == '' then
+        continue
+      end
+
       local id = ids[symbol]
       if id then
         table.insert(result, id)
@@ -217,7 +316,7 @@ function tokenizer.read(metadata: { [string]: file.Value }): (Tokenizer?, string
       end
     end
 
-    if knownCount < MostKept then
+    if knownCount < MostKept and #piece <= LongestKept then
       known[piece] = result
       knownCount += 1
     end
@@ -306,12 +405,6 @@ function tokenizer.read(metadata: { [string]: file.Value }): (Tokenizer?, string
   local function id(key: string): number?
     local found = metadata[key]
     return if type(found) == 'number' and tokens[found + 1] then found else nil
-  end
-
-  for index, token in tokens do
-    if not utf8.len(token) then
-      return nil, `token {index - 1} isn't UTF-8`
-    end
   end
 
   return {

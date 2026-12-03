@@ -47,6 +47,88 @@ suite.describe('tokenizer', function()
     expect(words:encode 'hello w').toEqual { 259, 260 }
   end)
 
+  -- One pair at a time, the earliest rank and then the leftmost: slow, and plainly what merging is.
+  local function slowly(text: string, merges: { string }): { string }
+    local ranks: { [string]: number } = {}
+    for index, merge in merges do
+      ranks[merge] = index
+    end
+
+    local symbols = string.split(text, '')
+    while true do
+      local best, rank = 0, math.huge
+      for index = 1, #symbols - 1 do
+        local found = ranks[`{symbols[index]} {symbols[index + 1]}`]
+        if found and found < rank then
+          best, rank = index, found
+        end
+      end
+
+      if best == 0 then
+        return symbols
+      end
+
+      symbols[best] ..= symbols[best + 1]
+      table.remove(symbols, best + 1)
+    end
+  end
+
+  suite.it('merges as one pair at a time would', function()
+    math.randomseed(77)
+    local merges = { 'a b', 'b a', 'a a', 'ab a', 'aa aa', 'b b', 'ab ab', 'ba b', 'aa b', 'aba ab', 'bb a' }
+    local given = metadata()
+    local tokens = given['tokenizer.ggml.tokens'] :: { file.Value }
+    local kinds = given['tokenizer.ggml.token_type'] :: { file.Value }
+    local names: { [number]: string } = {}
+    for _, merge in merges do
+      local token = string.gsub(merge, ' ', '')
+      table.insert(tokens, token)
+      table.insert(kinds, 1)
+    end
+
+    for index, token in tokens do
+      names[index - 1] = tostring(token)
+    end
+
+    given['tokenizer.ggml.merges'] = merges :: { file.Value }
+    local made = assert((tokenizer.read(given)))
+    for _ = 1, 400 do
+      local text = ''
+      for _ = 1, math.random(1, 40) do
+        text ..= if math.random() < 0.5 then 'a' else 'b'
+      end
+
+      local found: { string } = {}
+      for index, id in made:encode(text) do
+        found[index] = names[id]
+      end
+
+      expect(found).toEqual(slowly(text, merges))
+    end
+  end)
+
+  suite.it('encodes a long word', function()
+    expect(#words:encode(string.rep('he', 50000))).toBe(50000)
+  end)
+
+  suite.it('refuses what is not UTF-8, and too much to search for', function()
+    for _, kind in { 1, 3, 4 } do
+      local changed = metadata()
+      table.insert(changed['tokenizer.ggml.tokens'] :: { file.Value }, '\255')
+      table.insert(changed['tokenizer.ggml.token_type'] :: { file.Value }, kind)
+      local made, problem = tokenizer.read(changed)
+      expect(made).toBe(nil)
+      expect(problem).toBe 'token 264 isn\'t UTF-8'
+    end
+
+    local changed = metadata()
+    table.insert(changed['tokenizer.ggml.tokens'] :: { file.Value }, string.rep('x', 65536))
+    table.insert(changed['tokenizer.ggml.token_type'] :: { file.Value }, 3)
+    local made, problem = tokenizer.read(changed)
+    expect(made).toBe(nil)
+    expect(string.find(problem or '', 'at most 65536 are read', 1, true) ~= nil).toBe(true)
+  end)
+
   suite.it('splits digits by threes and leaves the last space of a run to a word', function()
     expect(words:encode '1212').toEqual { 261, 49, 50 }
     expect(words:encode '  w').toEqual { 32, 260 }
