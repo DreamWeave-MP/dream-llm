@@ -53,14 +53,19 @@ and a file asking for more than this is refused:
 | Metadata keys | 65536 | |
 | Elements of all arrays | 4194304 | |
 | Arrays inside arrays | 4 | 8 levels of JSON |
+| Bytes of a metadata key, and of a tensor's name | 65535, 1024 | |
+
+Tensors that share bytes are refused, so a file never takes more memory than it is long. A tokenizer
+with more tokens than the model has rows for is refused too.
 
 ## Decoding
 
-- The GPU finds the likeliest tokens, 64 by default, and only they are read back. Temperature, top-k,
+- The GPU finds the likeliest tokens, 64 by default and at most 512, and only they are read back. Temperature, top-k,
   top-p, and the repetition penalty work on those.
 - A seed gives the same text on the same device.
 - `cancel` ends a generation at once. A run on its way finishes, and what it read stays in the cache:
   `session.held` is exactly the ids the cache holds, and `session:keep(count)` forgets the rest.
 - A full cache ends a generation with `full`. Ids that don't fit are refused before anything runs.
+- A run that can't start, or whose scores aren't numbers, ends a generation with `failed`.
 - A session goes with its runtime. An application that restarts makes another and gives it the ids
   again, if it kept them.
