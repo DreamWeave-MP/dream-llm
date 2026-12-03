@@ -85,6 +85,8 @@ local function session(compiled: tensor.Model, positions: number, capacity: numb
 
     local waiting = table.clone(request.ids)
     local reading: GpuRead?
+    -- A run whose slices aren't all started.
+    local partway = false
     local generation: Generation
 
     local function finish(reason: Reason)
@@ -100,9 +102,12 @@ local function session(compiled: tensor.Model, positions: number, capacity: numb
       local taken = math.min(#waiting, positions)
       local now = table.move(waiting, 1, taken, 1, {})
       waiting = table.move(waiting, taken + 1, #waiting, 1, {})
-      compiled:run(now, #held)
-      table.move(now, 1, taken, #held + 1, held)
-      reading = compiled:readLater 'best'
+      local first = #held
+      table.move(now, 1, taken, first + 1, held)
+      partway = not compiled:start(now, first)
+      if not partway then
+        reading = compiled:readLater 'best'
+      end
     end
 
     generation = {
@@ -111,6 +116,15 @@ local function session(compiled: tensor.Model, positions: number, capacity: numb
       poll = function(_: Generation): boolean
         if generation.reason then
           return false
+        end
+
+        if partway then
+          partway = not compiled:step()
+          if not partway then
+            reading = compiled:readLater 'best'
+          end
+
+          return true
         end
 
         local now = reading
@@ -163,9 +177,16 @@ local function session(compiled: tensor.Model, positions: number, capacity: numb
         return true
       end,
       cancel = function(_: Generation)
-        if not generation.reason then
-          finish 'cancelled'
+        if generation.reason then
+          return
         end
+
+        -- What a run began is in the cache, and ends as it would have.
+        while partway do
+          partway = not compiled:step()
+        end
+
+        finish 'cancelled'
       end,
     }
 

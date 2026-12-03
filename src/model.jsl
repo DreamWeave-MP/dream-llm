@@ -27,6 +27,8 @@ export type Options = {
   --- less, and the most a run takes, 32 by default.
   capacity: number?,
   positions: number?,
+  --- How many parts a run is cut into, one a `poll`: 1 by default.
+  slices: number?,
   --- How many of the likeliest tokens each run gives: 64 by default.
   candidates: number?,
   --- Keeps every logit for reading too.
@@ -202,7 +204,13 @@ function model.graph(
     return nil, missing
   end
 
-  local graph = engine:graph { name = config.architecture, positions = positions, capacity = capacity }
+  local graph = engine:graph {
+    name = config.architecture,
+    positions = positions,
+    capacity = capacity,
+    slices = given.slices,
+  }
+
   local state = graph:lookup('embedding', embedding)
   for index, layer in layers do
     local function name(part: string): string return `layer {index - 1} {part}` end

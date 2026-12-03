@@ -26,6 +26,15 @@ local function tokens(): ({ string }, { number })
   return words, kinds
 end
 
+-- A file of each test's own: the source's tests and the packed ones run at once in one folder.
+local Started = `{os.clock()}`
+local files = 0
+
+local function stamp(): string
+  files += 1
+  return `{Started}-{files}`
+end
+
 --- A model of `architecture` whose matrices are q4_0 and whose vectors are f32, in a file.
 local function written(architecture: string): string
   math.randomseed(8401)
@@ -89,7 +98,7 @@ local function written(architecture: string): string
   }
 
   local bytes = fixture.gguf(keys, given, table.concat(parts))
-  local path = `dream-llm-test-{architecture}.gguf`
+  local path = `dream-llm-test-{stamp()}.gguf`
   local wrote, problem = fs.writeFile(path, bytes)
   assert(wrote, problem)
   return path
@@ -97,9 +106,9 @@ end
 
 local engine = tensor.engine(jess.gpu.device())
 
-local function session(path: string): (llm.Session, llm.Opened)
+local function session(path: string, slices: number?): (llm.Session, llm.Opened)
   local opened = assert(llm.open(path))
-  local loaded = assert(llm.load(engine, opened, { positions = 8 }))
+  local loaded = assert(llm.load(engine, opened, { positions = 8, slices = slices }))
   loaded.loading:wait()
   expect(loaded.loading:loaded()).toBe(loaded.loading.bytes)
   return assert(loaded.session()), opened
@@ -134,6 +143,21 @@ suite.describe('a model on a GPU', function()
       expect(finished(assert(second:generate { ids = rest, most = 8 }))).toEqual(whole)
       fs.remove(path)
     end
+  end)
+
+  suite.it('decodes the same cut into slices, cancelled between two of them or not', function()
+    local path = written 'llama'
+    local whole = session(path)
+    local ids = { 3, 1, 4, 1, 5, 9, 2, 6, 5, 3 }
+    local expected = finished(assert(whole:generate { ids = ids, most = 6 }))
+    local cut = session(path, 4)
+    local going = assert(cut:generate { ids = ids, most = 6 })
+    expect(going:poll()).toBe(true)
+    going:cancel()
+    expect(cut.held).toEqual(table.move(ids, 1, 8, 1, {}))
+    local rest = table.move(ids, 9, #ids, 1, {})
+    expect(finished(assert(cut:generate { ids = rest, most = 6 }))).toEqual(expected)
+    fs.remove(path)
   end)
 
   suite.it('says why it ended', function()
