@@ -44,7 +44,9 @@ local function entryOf(name: string, described: unknown, data: number, size: num
   local elements = 1
   for index, given in shape :: { unknown } do
     local dimension = whole(given)
-    if not dimension or dimension < 1 or index > Bounds.dimensions then
+    -- An object's index is a key.
+    local place = whole(index)
+    if not dimension or dimension < 1 or not place or place > Bounds.dimensions then
       return nil, `tensor {name}'s shape isn't 1 to {Bounds.dimensions} whole numbers of at least 1`
     end
 
@@ -129,6 +131,11 @@ function safetensors.read(from: source.Source): (file.File?, string?)
 
     table.insert(entries, entry)
     named[name] = entry
+  end
+
+  local overlap = file.overlap(entries)
+  if overlap then
+    return nil, overlap
   end
 
   table.sort(entries, function(left: file.Entry, right: file.Entry) return left.offset < right.offset end)

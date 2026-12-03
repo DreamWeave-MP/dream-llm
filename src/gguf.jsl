@@ -15,6 +15,8 @@ local Bounds = table.freeze {
   elements = 4 * 2 ^ 20,
   depth = 4,
   dimensions = 4,
+  key = 65535,
+  name = 1024,
 }
 
 local Window = 2 ^ 20
@@ -122,8 +124,12 @@ local function u64(from: Cursor, what: string): number
   return value
 end
 
-local function text(from: Cursor, what: string): string
+local function text(from: Cursor, what: string, most: number?): string
   local length = u64(from, `{what}'s length`)
+  if most and length > most then
+    from.fail(`{what} takes {length} bytes: at most {most} are read`)
+  end
+
   local bytes, at = from.take(length, what)
   if from.problem then
     return ''
@@ -164,7 +170,7 @@ local Readers: { [number]: Reader } = {
     local bytes, at = from.take(1, what)
     return buffer.readu8(bytes, at) ~= 0
   end,
-  [8] = text,
+  [8] = function(from, what) return text(from, what) end,
   [10] = function(from, what)
     local bytes, at = from.take(8, what)
     return buffer.readu32(bytes, at) + buffer.readu32(bytes, at + 4) * 2 ^ 32
@@ -247,15 +253,17 @@ function gguf.read(from: source.Source): (file.File?, string?)
   local metadata: { [string]: file.Value } = {}
   local count: Count = { elements = 0 }
   for number = 1, keys do
-    local key = text(place, `metadata key {number}`)
-    local kind = u32(place, `{key}'s type`)
-    local read = value(place, kind, key, 0, count)
+    local key = text(place, `metadata key {number}`, Bounds.key)
+    -- What an error says of it. It goes into the name of every element.
+    local called = string.sub(key, 1, 128)
+    local kind = u32(place, `{called}'s type`)
+    local read = value(place, kind, called, 0, count)
     if place.problem then
       return nil, place.problem
     end
 
     if metadata[key] ~= nil then
-      return nil, `metadata key {key} is there twice`
+      return nil, `metadata key {called} is there twice`
     end
 
     metadata[key] = read
@@ -269,7 +277,7 @@ function gguf.read(from: source.Source): (file.File?, string?)
   local entries: { file.Entry } = {}
   local named: { [string]: file.Entry } = {}
   for number = 1, tensors do
-    local name = text(place, `tensor {number}'s name`)
+    local name = text(place, `tensor {number}'s name`, Bounds.name)
     local dimensions = u32(place, `{name}'s number of dimensions`)
     if not place.problem and (dimensions < 1 or dimensions > Bounds.dimensions) then
       place.fail(`tensor {name} has {dimensions} dimensions: 1 to {Bounds.dimensions} are read`)
@@ -333,6 +341,11 @@ function gguf.read(from: source.Source): (file.File?, string?)
       local finish = entry.offset + entry.bytes
       return nil, `tensor {entry.name} ends at byte {finish}, past the end of the file, {from.size}`
     end
+  end
+
+  local overlap = file.overlap(entries)
+  if overlap then
+    return nil, overlap
   end
 
   return { format = 'gguf', entries = entries, named = named, metadata = metadata }, nil

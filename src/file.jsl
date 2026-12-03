@@ -21,4 +21,21 @@ export type File = {
   metadata: { [string]: Value },
 }
 
-return nil
+local file = {}
+
+--- What is wrong if two of `entries` have a byte in common, which no writer does, and which lets a
+--- small file ask for any amount of memory.
+function file.overlap(entries: { Entry }): string?
+  local sorted = table.clone(entries)
+  table.sort(sorted, function(left: Entry, right: Entry) return left.offset < right.offset end)
+  for index = 2, #sorted do
+    local before, after = sorted[index - 1], sorted[index]
+    if before.offset + before.bytes > after.offset then
+      return `tensors {before.name} and {after.name} overlap`
+    end
+  end
+
+  return nil
+end
+
+return table.freeze(file)

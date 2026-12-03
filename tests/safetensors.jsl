@@ -79,6 +79,13 @@ suite.describe('safetensors', function()
     expect(one '{"dtype":"F32","shape":[-1],"data_offsets":[0,4]}').toBe(
       'tensor a\'s shape isn\'t 1 to 4 whole numbers of at least 1'
     )
+    expect(one '{"dtype":"F32","shape":{"x":1},"data_offsets":[0,4]}').toBe(
+      'tensor a\'s shape isn\'t 1 to 4 whole numbers of at least 1'
+    )
+    local shared = '{"dtype":"F32","shape":[2],"data_offsets":[0,8]}'
+    local twice = `\{"a":{shared},"b":{shared}\}`
+    twice ..= string.rep(' ', -#twice % 4)
+    expect(string.find(problem(file(twice, 64)), 'overlap', 1, true) ~= nil).toBe(true)
     expect(one '3').toBe 'tensor a isn\'t described by an object'
     expect(string.find(one '{"dtype":"F32","shape":[999],"data_offsets":[0,3996]}', 'aren\'t a range', 1, true) ~= nil).toBe(
       true

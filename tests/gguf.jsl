@@ -87,6 +87,38 @@ suite.describe('gguf', function()
     end
   end)
 
+  suite.it('refuses tensors that share bytes, which could ask for any amount of memory', function()
+    local shared: { fixture.Given } = {}
+    for index = 1, 100 do
+      shared[index] = { name = `v{index}`, dimensions = { 16 }, kind = 0, offset = 0 }
+    end
+
+    expect(string.find(refused(Keys, shared), 'overlap', 1, true) ~= nil).toBe(true)
+    expect(refused(Keys, {
+      { name = 'matrix', dimensions = { 32, 2 }, kind = 2, offset = 0 },
+      { name = 'vector', dimensions = { 4 }, kind = 0, offset = 32 },
+    })).toBe 'tensors matrix and vector overlap'
+  end)
+
+  suite.it('refuses long names, and keeps them out of what an array costs', function()
+    expect(refused({ fixture.number(string.rep('k', 65536), 1) }, Tensors)).toBe(
+      'metadata key 1 takes 65536 bytes: at most 65535 are read'
+    )
+    local long: { fixture.Given } = {
+      { name = string.rep('n', 1025), dimensions = { 4 }, kind = 0, offset = 0 },
+    }
+
+    expect(refused(Keys, long)).toBe 'tensor 1\'s name takes 1025 bytes: at most 1024 are read'
+    local key: fixture.Key = {
+      name = string.rep('k', 65535),
+      write = function(to)
+        to.u32(99)
+      end,
+    }
+
+    expect(#refused({ key }, Tensors) < 512).toBe(true)
+  end)
+
   suite.it('says what is wrong, and where', function()
     expect(problem(buffer.fromstring 'GGML    ')).toBe 'not a GGUF file: it doesn\'t start with GGUF'
     expect(problem(buffer.fromstring 'GGUF')).toBe(
