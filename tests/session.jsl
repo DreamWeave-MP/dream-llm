@@ -23,7 +23,7 @@ local function picks(options: makeSampler.Options, count: number): { number }
   local sampler = makeSampler(options)
   local picked: { number } = {}
   for index = 1, count do
-    picked[index] = sampler:pick(Some, {})
+    picked[index] = assert(sampler:pick(Some, {}))
   end
 
   return picked
@@ -79,16 +79,28 @@ suite.describe('sampler', function()
     end
   end)
 
+  suite.it('passes over scores that aren\'t numbers', function()
+    local nan = 0 / 0
+    local sampler = makeSampler {}
+    expect(sampler:pick(candidates { { 7, nan }, { 3, 1 }, { 2, nan }, { 5, 3 } }, {})).toBe(5)
+    expect(sampler:pick(candidates { { 7, nan }, { 2, nan } }, {})).toBe(nil)
+  end)
+
   suite.it('refuses options that mean nothing', function()
-    expect(function() makeSampler { repetition = math.huge } end).toThrow 'a temperature is at least 0'
+    for _, repetition in { math.huge, 1e300, 0, -1, 0 / 0 } do
+      expect(function() makeSampler { repetition = repetition } end).toThrow 'a repetition penalty from'
+    end
+
     expect(function() makeSampler { temperature = -1 } end).toThrow 'a temperature is at least 0'
     expect(function() makeSampler { topP = 0 } end).toThrow 'a temperature is at least 0'
   end)
 end)
 
+type Told = { failing: boolean, slices: boolean, stepping: boolean, runs: { { number } } }
+
 --- A model of no GPU, whose every run gives `best`, and which may be told to fail.
-local function stub(best: buffer): (tensor.Model, { failing: boolean, runs: { { number } } })
-  local told = { failing = false, runs = {} :: { { number } } }
+local function stub(best: buffer): (tensor.Model, Told)
+  local told: Told = { failing = false, slices = false, stepping = false, runs = {} }
   local read = { poll = function(_: unknown): buffer return best end }
   local model = {
     start = function(_: unknown, ids: { number }): boolean
@@ -97,6 +109,13 @@ local function stub(best: buffer): (tensor.Model, { failing: boolean, runs: { { 
       end
 
       table.insert(told.runs, ids)
+      return not told.slices
+    end,
+    step = function(_: unknown): boolean
+      if told.stepping then
+        error 'the slice failed'
+      end
+
       return true
     end,
     readLater = function(_: unknown): unknown return read end,
@@ -118,6 +137,7 @@ suite.describe('session', function()
     end
 
     expect(generation.reason).toBe 'failed'
+    expect(#session.held).toBe(0)
     expect(ended).toBe 'failed'
     expect((session:generate { ids = { 2 } }) ~= nil).toBe(true)
   end)
@@ -138,6 +158,51 @@ suite.describe('session', function()
 
     expect(again.ids).toEqual { 7 }
     expect(session.held).toEqual { 3 }
+  end)
+
+  suite.it('forgets what it read and says it ended, whatever fails', function()
+    for _, cancelling in { false, true } do
+      local model, told = stub(Some)
+      local session = makeSession(model, 2, 16)
+      local whole = assert(session:generate { ids = { 9 }, most = 1 })
+      while whole:poll() do
+      end
+
+      told.slices = true
+      told.stepping = true
+      local ended: { string } = {}
+      local generation = assert(session:generate {
+        ids = { 1, 2, 3 },
+        done = function(reason) table.insert(ended, reason) end,
+      })
+
+      expect(generation:poll()).toBe(true)
+      expect(session.held).toEqual { 9, 1, 2 }
+      expect(function()
+        if cancelling then
+          generation:cancel()
+        else
+          generation:poll()
+        end
+      end).toThrow 'the slice failed'
+      expect(ended).toEqual { 'failed' }
+      expect(session.held).toEqual { 9 }
+      expect(generation:poll()).toBe(false)
+      expect((session:generate { ids = { 4 } }) ~= nil).toBe(true)
+    end
+  end)
+
+  suite.it('is full, after a callback throws at the last place', function()
+    local session = makeSession((stub(Some)), 4, 2)
+    local generation = assert(session:generate {
+      ids = { 1, 2 },
+      token = function() error 'the callback failed' end,
+    })
+
+    expect(generation:poll()).toBe(true)
+    expect(function() generation:poll() end).toThrow 'the callback failed'
+    expect(generation:poll()).toBe(false)
+    expect(generation.reason).toBe 'full'
   end)
 
   suite.it('gives as many as were asked for, and none for 0', function()

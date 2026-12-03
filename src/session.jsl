@@ -10,8 +10,8 @@ local makeSampler = require './sampler'
 local tensor = require '@jess/tensor'
 
 --- Why a generation ended: `stop`, an id that ends a text; `length`, as many as were asked for;
---- `full`, no room left in the cache; `cancelled`; or `failed`, a run that couldn't start or whose
---- scores weren't numbers.
+--- `full`, no room left in the cache; `cancelled`; or `failed`, a run that couldn't be made or
+--- whose scores weren't numbers. One that failed leaves nothing of itself in the cache.
 export type Reason = 'stop' | 'length' | 'full' | 'cancelled' | 'failed'
 
 export type Request = {
@@ -50,9 +50,6 @@ export type Session = {
   model: tensor.Model,
 }
 
---- What a run gives for an index where it has no more candidates.
-local Nowhere = 0xffffffff
-
 local function session(compiled: tensor.Model, positions: number, capacity: number): Session
   local held: { number } = {}
   local running: Generation?
@@ -88,10 +85,17 @@ local function session(compiled: tensor.Model, positions: number, capacity: numb
     end
 
     local waiting = table.clone(request.ids)
+    local before = #held
     local reading: GpuRead?
     -- A run whose slices aren't all started.
     local partway = false
     local generation: Generation
+    local function forget(count: number)
+      for index = #held, count + 1, -1 do
+        table.remove(held, index)
+      end
+    end
+
     local function finish(reason: Reason)
       generation.reason = reason
       local done = request.done
@@ -100,29 +104,57 @@ local function session(compiled: tensor.Model, positions: number, capacity: numb
       end
     end
 
-    --- Starts a run over what is waiting, as much as one takes.
-    local function start()
-      local taken = math.min(#waiting, positions)
-      local now = table.move(waiting, 1, taken, 1, {})
-      local first = #held
-      -- If this throws, the generation has ended, and what it was to read isn't held.
-      generation.reason = 'failed'
-      partway = not compiled:start(now, first)
-      waiting = table.move(waiting, taken + 1, #waiting, 1, {})
-      table.move(now, 1, taken, first + 1, held)
-      if not partway then
-        reading = compiled:readLater 'best'
+    --- Ends it, and forgets what it read: rows of a run that didn't end are anything.
+    local function fail()
+      forget(before)
+      finish 'failed'
+    end
+
+    --- What `method` of the model gives, or its error once the generation has ended.
+    local function attempt<R, A...>(method: (A...) -> R, ...: A...): R
+      -- A model's run throws when its device is lost or has no memory left.
+      local worked, result = pcall(method, ...)
+      if not worked then
+        fail()
+        error(result, 0)
       end
 
-      generation.reason = nil
+      return result
     end
+
+    local function read() reading = attempt(compiled.readLater, compiled, 'best') end
 
     --- Starts the next slice of a run.
     local function follow()
-      partway = not compiled:step()
+      partway = not attempt(compiled.step, compiled)
       if not partway then
-        reading = compiled:readLater 'best'
+        read()
       end
+    end
+
+    --- Starts a run over what is waiting, as much as one takes, and says whether there was room.
+    local function start(): boolean
+      if #generation.ids > 0 and #generation.ids >= most then
+        finish 'length'
+        return false
+      end
+
+      local first = #held
+      if first >= capacity then
+        finish 'full'
+        return false
+      end
+
+      local taken = math.min(#waiting, positions)
+      local now = table.move(waiting, 1, taken, 1, {})
+      partway = not attempt(compiled.start, compiled, now, first)
+      waiting = table.move(waiting, taken + 1, #waiting, 1, {})
+      table.move(now, 1, taken, first + 1, held)
+      if not partway then
+        read()
+      end
+
+      return true
     end
 
     generation = {
@@ -134,29 +166,23 @@ local function session(compiled: tensor.Model, positions: number, capacity: numb
         end
 
         if partway then
-          generation.reason = 'failed'
           follow()
-          generation.reason = nil
           return true
         end
 
         local now = reading
         if not now then
-          start()
-          return true
+          return start()
         end
 
-        generation.reason = 'failed'
-        local best = now:poll()
-        generation.reason = nil
+        local best = attempt(now.poll, now)
         if not best then
           return true
         end
 
         reading = nil
         if #waiting > 0 then
-          start()
-          return true
+          return start()
         end
 
         if #generation.ids >= most then
@@ -165,12 +191,12 @@ local function session(compiled: tensor.Model, positions: number, capacity: numb
         end
 
         -- No score is above another that isn't a number, so there may be none.
-        if buffer.readu32(best, 0) == Nowhere then
-          finish 'failed'
+        local id = sampler:pick(best, seen)
+        if not id then
+          fail()
           return false
         end
 
-        local id = sampler:pick(best, seen)
         if stops[id] then
           finish 'stop'
           return false
@@ -190,18 +216,7 @@ local function session(compiled: tensor.Model, positions: number, capacity: numb
           return false
         end
 
-        if #generation.ids >= most then
-          finish 'length'
-          return false
-        end
-
-        if #held >= capacity then
-          finish 'full'
-          return false
-        end
-
-        start()
-        return true
+        return start()
       end,
       cancel = function(_: Generation)
         if generation.reason then
@@ -210,7 +225,7 @@ local function session(compiled: tensor.Model, positions: number, capacity: numb
 
         -- What a run began is in the cache, and ends as it would have.
         while partway do
-          partway = not compiled:step()
+          partway = not attempt(compiled.step, compiled)
         end
 
         finish 'cancelled'

@@ -16,11 +16,16 @@ export type Options = {
 }
 
 export type Sampler = {
-  --- The token of `candidates`, pairs of an index and the bits of its score, `seen` before or not.
-  pick: (self: Sampler, candidates: buffer, seen: { [number]: boolean }) -> number,
+  --- The token of `candidates`, pairs of an index and the bits of its score, `seen` before or not;
+  --- nil if none of them has a score that is a number.
+  pick: (self: Sampler, candidates: buffer, seen: { [number]: boolean }) -> number?,
 }
 
+--- What a run gives for an index where it has no more candidates.
 local Nowhere = 0xffffffff
+
+--- The most a score is divided or multiplied by: past any use, and no score becomes infinite.
+local MostRepetition = 1000
 
 --- xorshift32 (Marsaglia, "Xorshift RNGs"): a number from 0 up to but not 1 each call.
 local function random(seed: number): () -> number
@@ -43,9 +48,10 @@ local function sampler(options: Options?): Sampler
   local given: Options = options or {}
   local temperature, topP = given.temperature or 0, given.topP or 1
   local repetition, topK = given.repetition or 1, given.topK or math.huge
-  local penalty = repetition > 0 and repetition < math.huge
+  local penalty = repetition >= 1 / MostRepetition and repetition <= MostRepetition
   if not (temperature >= 0) or not (topP > 0) or not penalty or not (topK >= 1) then
-    error('@dream-llm: a temperature is at least 0, top-k at least 1, and the others above 0 and finite')
+    local bounds = `and a repetition penalty from 1/{MostRepetition} to {MostRepetition}`
+    error(`@dream-llm: a temperature is at least 0, top-k at least 1, top-p above 0, {bounds}`)
   end
 
   local nextNumber = random(given.seed or 0)
@@ -59,7 +65,11 @@ local function sampler(options: Options?): Sampler
         end
 
         local score = buffer.readf32(candidates, at + 4)
-        if seen[id] and math.abs(score) < math.huge then
+        if score ~= score then
+          continue
+        end
+
+        if seen[id] then
           score = if score > 0 then score / repetition else score * repetition
         end
 
@@ -77,7 +87,7 @@ local function sampler(options: Options?): Sampler
 
       local first = found[1]
       if not first then
-        error('@dream-llm: a run gave no candidates')
+        return nil
       end
 
       -- How much likelier than another an infinite score is has no number.
