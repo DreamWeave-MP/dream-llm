@@ -35,8 +35,11 @@ local function stamp(): string
   return `{Started}-{files}`
 end
 
+type Change = { heads: number?, words: number?, epsilon: number? }
+
 --- A model of `architecture` whose matrices are q4_0 and whose vectors are f32, in a file.
-local function written(architecture: string): string
+local function written(architecture: string, change: Change?): string
+  local changed: Change = change or {}
   math.randomseed(8401)
   local parts: { string } = {}
   local length = 0
@@ -81,15 +84,20 @@ local function written(architecture: string): string
   end
 
   local words, kinds = tokens()
+  for index = 1, changed.words or 0 do
+    table.insert(words, `more{index}`)
+    table.insert(kinds, 1)
+  end
+
   local keys: { fixture.Key } = {
     fixture.text('general.architecture', architecture),
     fixture.number(`{architecture}.block_count`, Layers),
     fixture.number(`{architecture}.embedding_length`, Width),
     fixture.number(`{architecture}.feed_forward_length`, Hidden),
-    fixture.number(`{architecture}.attention.head_count`, 4),
+    fixture.number(`{architecture}.attention.head_count`, changed.heads or 4),
     fixture.number(`{architecture}.attention.head_count_kv`, 2),
     fixture.number(`{architecture}.context_length`, Capacity),
-    fixture.real(`{architecture}.attention.layer_norm_rms_epsilon`, 1e-5),
+    fixture.real(`{architecture}.attention.layer_norm_rms_epsilon`, changed.epsilon or 1e-5),
     fixture.text('tokenizer.ggml.model', 'gpt2'),
     fixture.text('tokenizer.ggml.pre', 'llama-bpe'),
     fixture.texts('tokenizer.ggml.tokens', words),
@@ -240,6 +248,30 @@ suite.describe('a model on a GPU', function()
     expect(made).toBe(nil)
     expect(problem).toBe(`{path}: the architecture is gemma: only llama and smollm3 are built`)
     fs.remove(path)
+    for expected, change in
+      {
+        ['the tokenizer has 257 tokens, and the model rows for 256'] = { words = 1 },
+        ['its heads are 2 wide: a multiple of 4 was expected'] = { heads = 16 },
+        ['its epsilon is 2 '] = { epsilon = 2 },
+      } :: { [string]: Change }
+    do
+      local changed = written('llama', change)
+      local _, why = llm.open(changed)
+      expect(string.match(why or '', expected) or why).toBe(expected)
+      fs.remove(changed)
+    end
+
+    local good = written 'llama'
+    local opened = assert(llm.open(good))
+    for _, candidates in { 0, 1.5 } do
+      local loaded = assert(llm.load(engine, opened, { candidates = candidates }))
+      loaded.loading:wait()
+      local none, why = loaded.session()
+      expect(none).toBe(nil)
+      expect(why).toBe(`it gives 1 to 512 candidates, not {candidates}`)
+    end
+
+    fs.remove(good)
     local _, missing = llm.open 'nothing.gguf'
     expect(type(missing)).toBe 'string'
   end)

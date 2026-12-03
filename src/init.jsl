@@ -68,6 +68,10 @@ function dreamLlm.open(path: string): (Opened?, string?)
     return nil, `{path}: {unread}`
   end
 
+  if words.size > config.vocabulary then
+    return nil, `{path}: the tokenizer has {words.size} tokens, and the model rows for {config.vocabulary}`
+  end
+
   return { path = path, file = found, config = config, tokenizer = words }, nil
 end
 

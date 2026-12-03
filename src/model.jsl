@@ -51,6 +51,9 @@ local Most: { [string]: number } = {
   context = 2 ^ 24,
 }
 
+--- The most candidates a run gives.
+local MostCandidates = 512
+
 local model = {}
 
 --- What a file says of its model, or nil and what it doesn't.
@@ -115,6 +118,14 @@ function model.config(given: file.File): (Config?, string?)
     return nil, `{heads} heads of {config.dimensions}, {config.keyHeads} of keys, don't make a width of {width}`
   end
 
+  if config.dimensions % 4 ~= 0 then
+    return nil, `its heads are {config.dimensions} wide: a multiple of 4 was expected`
+  end
+
+  if config.epsilon < 2 ^ -126 or config.epsilon > 1 or config.base < 1 or config.base >= 2 ^ 64 then
+    return nil, `its epsilon is {config.epsilon} and its rotary base {config.base}, which aren't a model's`
+  end
+
   local scaling = metadata[`{architecture}.rope.scaling.type`]
   if (scaling ~= nil and scaling ~= 'none') or given.named['rope_freqs.weight'] then
     return nil, 'its rotary positions are scaled, which isn\'t built'
@@ -149,6 +160,11 @@ function model.graph(
     end
 
     return found
+  end
+
+  local candidates = math.min(given.candidates or 64, config.vocabulary)
+  if not (candidates >= 1 and candidates <= MostCandidates and candidates % 1 == 0) then
+    return nil, `it gives 1 to {MostCandidates} candidates, not {candidates}`
   end
 
   local width, hidden = config.width, config.hidden
@@ -242,7 +258,6 @@ function model.graph(
 
   local last = graph:norm('norm', graph:last('last', state), norm, config.epsilon)
   local logits = graph:multiply('logits', last, head)
-  local candidates = math.min(given.candidates or 64, config.vocabulary)
   graph:keep(graph:top('best', logits, candidates))
   if given.logits then
     graph:keep(logits)
