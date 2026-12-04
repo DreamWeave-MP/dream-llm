@@ -29,6 +29,8 @@ export type Options = {
   positions: number?,
   --- How many parts a run is cut into, one a `poll`: 1 by default.
   slices: number?,
+  --- Whether its plans time each pass, for `GpuPlan:timings`, at a cost to every run.
+  timed: boolean?,
   --- How many of the likeliest tokens each run gives: 64 by default.
   candidates: number?,
   --- Keeps every logit for reading too.
@@ -271,6 +273,7 @@ function model.graph(
     positions = positions,
     capacity = capacity,
     slices = given.slices,
+    timed = given.timed,
   }
 
   local state = graph:lookup('embedding', embedding)
