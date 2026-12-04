@@ -83,6 +83,51 @@ suite.describe('a model', function()
     expect(function() loading:poll() end).toThrow 'changed while it was loading'
     fs.remove(path)
   end)
+
+  suite.it('is refused before any buffer is made where its tensors take more than they may', function()
+    local path = `dream-llm-memory-{os.time()}-{math.random()}.bin`
+    local wrote, unwritten = fs.writeFile(path, string.rep('a', 1024))
+    assert(wrote, unwritten)
+    local made = 0
+    local device = {
+      limits = { bufferSize = 2 ^ 52 },
+      room = { loads = 64 },
+      buffer = function(): unknown
+        made += 1
+        return nil
+      end,
+    }
+
+    local engine = ((
+      { device = device, arena = function(): unknown return {} end } :: unknown
+    ) :: tensor.Engine)
+    local function entry(bytes: number): file.Entry
+      return { name = 'm', format = 'f32', shape = { 16, bytes // 64 }, offset = 0, bytes = bytes }
+    end
+
+    local none, why = loader.load(engine, path, { entry(1024) }, { memory = 1020 })
+    expect(none).toBeNil()
+    expect(why).toBe 'its tensors take 1024 bytes, past the 1020 they may'
+    -- A file says how long its tensors are, whatever it holds.
+    local huge = loader.Memory + 64
+    none, why = loader.load(engine, path, { entry(huge) })
+    expect(none).toBeNil()
+    expect(why).toBe(`its tensors take {huge} bytes, past the {loader.Memory} they may`)
+    expect(made).toBe(0)
+    fs.remove(path)
+  end)
+
+  suite.it('names every tensor its graph reads', function()
+    local used = model.uses(assert((model.config(given()))))
+    local count = 0
+    for _ in used do
+      count += 1
+    end
+
+    expect(count).toBe(3 + 9)
+    expect(used['blk.0.ffn_down.weight']).toBe(true)
+    expect(used['rope_freqs.weight']).toBeNil()
+  end)
 end)
 
 return suite

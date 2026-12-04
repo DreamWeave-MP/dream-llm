@@ -58,6 +58,9 @@ and a file asking for more than this is refused:
 
 Tensors that share bytes are refused, so a file never takes more memory than it is long. A tokenizer
 with more tokens than the model has rows for is refused too.
+A sparse file takes no room on disk for what it says it holds, so `llm.load` loads only the tensors
+the model reads, and refuses them before anything is made on the GPU if they take more than
+`memory` (8 GiB by default).
 
 ## Decoding
 

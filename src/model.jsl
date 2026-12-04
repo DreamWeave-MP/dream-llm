@@ -33,6 +33,21 @@ export type Options = {
   candidates: number?,
   --- Keeps every logit for reading too.
   logits: boolean?,
+  --- The most bytes its weights may take on the device: 8 GiB by default.
+  memory: number?,
+}
+
+--- The tensors of a layer, by what the graph calls them, named after `blk.<index>.`.
+local LayerTensors: { [string]: string } = {
+  attentionNorm = 'attn_norm',
+  query = 'attn_q',
+  key = 'attn_k',
+  value = 'attn_v',
+  output = 'attn_output',
+  hiddenNorm = 'ffn_norm',
+  gate = 'ffn_gate',
+  up = 'ffn_up',
+  down = 'ffn_down',
 }
 
 local Architectures: { [string]: { unturned: number } } = {
@@ -152,6 +167,19 @@ function model.config(given: file.File): (Config?, string?)
   return config, nil
 end
 
+--- The names of the tensors the graph of a model of `config` reads: a file's others are never
+--- loaded.
+function model.uses(config: Config): { [string]: boolean }
+  local names = { ['token_embd.weight'] = true, ['output_norm.weight'] = true, ['output.weight'] = true }
+  for index = 0, config.layers - 1 do
+    for _, name in LayerTensors do
+      names[`blk.{index}.{name}.weight`] = true
+    end
+  end
+
+  return names
+end
+
 --- The graph of a file's model, over tensors that may still be loading, or nil and what the file
 --- doesn't have. Its kept values are `best` and, if asked for, `logits`.
 function model.graph(
@@ -206,15 +234,15 @@ function model.graph(
   local layers: { Layer } = {}
   for index = 0, config.layers - 1 do
     local at = `blk.{index}`
-    local attentionNorm = weights(`{at}.attn_norm`, { width })
-    local query = weights(`{at}.attn_q`, { width, width })
-    local key = weights(`{at}.attn_k`, { shared, width })
-    local value = weights(`{at}.attn_v`, { shared, width })
-    local output = weights(`{at}.attn_output`, { width, width })
-    local hiddenNorm = weights(`{at}.ffn_norm`, { width })
-    local gate = weights(`{at}.ffn_gate`, { hidden, width })
-    local up = weights(`{at}.ffn_up`, { hidden, width })
-    local down = weights(`{at}.ffn_down`, { width, hidden })
+    local attentionNorm = weights(`{at}.{LayerTensors.attentionNorm}`, { width })
+    local query = weights(`{at}.{LayerTensors.query}`, { width, width })
+    local key = weights(`{at}.{LayerTensors.key}`, { shared, width })
+    local value = weights(`{at}.{LayerTensors.value}`, { shared, width })
+    local output = weights(`{at}.{LayerTensors.output}`, { width, width })
+    local hiddenNorm = weights(`{at}.{LayerTensors.hiddenNorm}`, { width })
+    local gate = weights(`{at}.{LayerTensors.gate}`, { hidden, width })
+    local up = weights(`{at}.{LayerTensors.up}`, { hidden, width })
+    local down = weights(`{at}.{LayerTensors.down}`, { width, hidden })
     if
       not (attentionNorm and query and key and value and output and hiddenNorm and gate and up and down)
     then

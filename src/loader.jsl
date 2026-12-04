@@ -43,31 +43,40 @@ local Block = 256 * 2 ^ 20
 --- in a word.
 local Step = 4
 
---- Starts loading the entries of the file at `path`, which had `stamp` when they were read of it, or
---- has the one it has now.
+--- How the entries of a file are loaded. `stamp` is what the file had when they were read of it,
+--- what it has now by default; `memory` is the most bytes they may take on the device, Memory by
+--- default; `block` is the most one buffer holds, Block by default, unless a tensor is larger.
+export type Options = { stamp: string?, memory: number?, block: number? }
+
+--- The most bytes a model's tensors take on the device unless a caller says otherwise. A file may
+--- say its tensors are as long as it likes, and a sparse one takes no room on disk for them.
+loader.Memory = 8 * 2 ^ 30
+
+--- Where a run of matrices lies in the file: from entry `first` to `last`, sorted by offset, in
+--- `size` bytes from byte `from`.
+type Run = { first: number, last: number, from: number, size: number }
+
+--- Starts loading `entries` of the file at `path`, once they are known to fit.
 function loader.load(
   engine: tensor.Engine,
   path: string,
   entries: { file.Entry },
-  block: number?,
-  stamp: string?
+  options: Options?
 ): (Loading?, string?)
+  local given: Options = options or {}
   local device = engine.device
   local present, unread = loader.stamp(path)
   if not present then
     return nil, unread
   end
 
-  local known = stamp or present
+  local known = given.stamp or present
   if present ~= known then
     return nil, `{path} changed since it was opened`
   end
 
-  local most = math.min(block or Block, device.limits.bufferSize)
-  local arena = engine:arena(2 ^ 20)
-  local tensors: { [string]: tensor.Tensor } = {}
-  local parts: { Part } = {}
-  local matrices: { file.Entry } = {}
+  local most = math.min(given.block or Block, device.limits.bufferSize)
+  local vectors: { file.Entry }, matrices: { file.Entry } = {}, {}
   local total = 0
 
   for _, entry in entries do
@@ -80,13 +89,12 @@ function loader.load(
       return nil, `{entry.name} is a vector of {entry.format}: only f32 ones are read`
     end
 
-    local made = arena:tensor(entry.format, entry.shape)
-    table.insert(parts, { target = made.buffer, at = made.offset, from = entry.offset, size = entry.bytes })
-    tensors[entry.name] = made
+    table.insert(vectors, entry)
     total += entry.bytes
   end
 
   table.sort(matrices, function(left: file.Entry, right: file.Entry) return left.offset < right.offset end)
+  local runs: { Run } = {}
   local index = 1
   while index <= #matrices do
     local first = matrices[index].offset - matrices[index].offset % Step
@@ -103,16 +111,33 @@ function loader.load(
       return nil, `{matrices[index].name} takes {size} bytes: the device's buffers hold {limit}`
     end
 
-    local target = device:buffer(math.ceil(size / 16) * 16, 'storage')
-    -- What is past the last whole word is padding the file may not have.
-    table.insert(parts, { target = target, at = 0, from = first, size = size })
+    table.insert(runs, { first = index, last = last, from = first, size = size })
     total += size
-    for number = index, last do
-      local entry = matrices[number]
-      tensors[entry.name] = tensor.view(target, entry.offset - first, entry.format, entry.shape)
-    end
-
     index = last + 1
+  end
+
+  local memory = given.memory or loader.Memory
+  if total > memory then
+    return nil, `its tensors take {total} bytes, past the {memory} they may`
+  end
+
+  local arena = engine:arena(2 ^ 20)
+  local tensors: { [string]: tensor.Tensor } = {}
+  local parts: { Part } = {}
+  for _, entry in vectors do
+    local made = arena:tensor(entry.format, entry.shape)
+    table.insert(parts, { target = made.buffer, at = made.offset, from = entry.offset, size = entry.bytes })
+    tensors[entry.name] = made
+  end
+
+  for _, run in runs do
+    local target = device:buffer(math.ceil(run.size / 16) * 16, 'storage')
+    -- What is past the last whole word is padding the file may not have.
+    table.insert(parts, { target = target, at = 0, from = run.from, size = run.size })
+    for number = run.first, run.last do
+      local entry = matrices[number]
+      tensors[entry.name] = tensor.view(target, entry.offset - run.from, entry.format, entry.shape)
+    end
   end
 
   local going: { GpuLoad } = {}

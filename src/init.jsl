@@ -90,12 +90,21 @@ end
 --- Starts loading an opened model, and gives what makes a session of it once it is there. Each
 --- session is a cache of its own over the same weights.
 function dreamLlm.load(engine: tensor.Engine, opened: Opened, options: Options?): (Loaded?, string?)
-  local loading, problem = loader.load(engine, opened.path, opened.file.entries, nil, opened.stamp)
+  local given: Options = options or {}
+  local used = model.uses(opened.config)
+  local entries = {}
+  for _, entry in opened.file.entries do
+    if used[entry.name] then
+      table.insert(entries, entry)
+    end
+  end
+
+  local loading, problem =
+    loader.load(engine, opened.path, entries, { stamp = opened.stamp, memory = given.memory })
   if not loading then
     return nil, problem
   end
 
-  local given: Options = options or {}
   local capacity = math.min(given.capacity or 2048, opened.config.context)
   local positions = math.min(given.positions or 32, capacity)
   local function session(): (Session?, string?)
