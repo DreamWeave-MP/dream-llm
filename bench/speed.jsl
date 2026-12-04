@@ -8,6 +8,8 @@ local llm = require '../src'
 local tensor = require '@jess/tensor'
 
 local Prompt, Decode, Repeats = 512, 64, 3
+-- The steps decoded from an empty cache, timed as one.
+local Fresh = 128
 local path, run, matrices = ...
 local positions = tonumber(run) or 32
 
@@ -36,7 +38,7 @@ for index = 1, Prompt do
   ids[index] = index * 7919 % 100000 + 300
 end
 
-local prompts: { number }, firsts: { number }, steps: { number } = {}, {}, {}
+local prompts: { number }, firsts: { number }, steps: { number }, fresh: { number } = {}, {}, {}, {}
 
 for repeated = 0, Repeats do
   clock = os.clock()
@@ -68,10 +70,20 @@ for repeated = 0, Repeats do
     end
   end
 
+  clock = os.clock()
+  for step = 0, Fresh - 1 do
+    model:run({ ids[step + 1] }, step)
+    model:read 'best'
+  end
+
+  if repeated > 0 then
+    table.insert(fresh, (os.clock() - clock) / Fresh)
+  end
 end
 
 local total = median(prompts)
 print(string.format('prompt: %d ids in %.3f s, %.1f a second, %d a run', Prompt, total, Prompt / total, positions))
 print(string.format('first token after one id: %.1f ms', median(firsts) * 1000))
 print(string.format('decode: %.1f ms each, %.1f a second', median(steps) * 1000, 1 / median(steps)))
+print(string.format('decode from nothing: %d in %.2f ms each, %.1f a second', Fresh, median(fresh) * 1000, 1 / median(fresh)))
 print(string.format('memory: %d bytes of buffers', device.memory.buffers))
