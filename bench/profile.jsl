@@ -1,0 +1,94 @@
+--!strict
+-- Where a step's GPU time goes: each pass of a decode step and of a prompt run, by kernel, from
+-- the device's timestamps, beside the wall time of the step around them.
+--
+-- Run: jess run --capability filesystem.read bench/profile.jsl MODEL.gguf [POSITIONS] [CONTEXT] [matrices]
+local llm = require '../src'
+local tensor = require '@jess/tensor'
+
+local Steps = 16
+local path, run, context, matrices = ...
+local positions, filled = tonumber(run) or 32, tonumber(context) or 512
+
+local device = jess.gpu.device { power = 'high', matrices = matrices == 'matrices' }
+assert(device.timestamps, 'the device times no passes')
+print(`adapter: {device.name} ({device.backend})`)
+local engine = tensor.engine(device)
+local opened = assert(llm.open(path))
+local loaded = assert(llm.load(engine, opened, { capacity = 1024, positions = positions, timed = true }))
+loaded.loading:wait()
+local model = assert(loaded.session()).model
+
+local ids: { number } = {}
+for index = 1, filled do
+  ids[index] = index * 7919 % 100000 + 300
+end
+
+local position = 0
+while position < filled do
+  local count = math.min(positions, filled - position)
+  model:run(table.move(ids, position + 1, position + count, 1, {}), position)
+  position += count
+end
+
+model:read 'best'
+
+--- Each pass's milliseconds, summed by what its name says it does, over `plans`.
+local function gathered(plans: { GpuPlan }, into: { [string]: { number } })
+  for _, plan in plans do
+    for _, timing in plan:timings() or {} do
+      local kind = string.gsub(string.gsub(timing.pass, '%d+', '#'), '^blk%.#%.', '')
+      local sums = into[kind] or { 0, 0 }
+      sums[1] += timing.ms or 0
+      sums[2] += 1
+      into[kind] = sums
+    end
+  end
+end
+
+local function report(title: string, by: { [string]: { number } }, runs: number, wall: number)
+  local kinds: { string } = {}
+  local total = 0
+  for kind, sums in by do
+    table.insert(kinds, kind)
+    total += sums[1]
+  end
+
+  table.sort(kinds, function(left, right) return by[left][1] > by[right][1] end)
+  print(string.format('%s: %.2f ms of GPU passes a run, %.2f ms of wall', title, total / runs, wall))
+  for _, kind in kinds do
+    local sums = by[kind]
+    print(string.format('  %8.3f ms %5.1f%%  %4d passes  %s', sums[1] / runs, sums[1] / total * 100, sums[2] // runs, kind))
+  end
+end
+
+-- A card left idle while the model loaded drops its clocks: what is timed is the step at the
+-- clocks it keeps under load.
+local warming = os.clock()
+while os.clock() - warming < 0.5 do
+  model:run({ ids[1] }, filled)
+  model:read 'best'
+end
+
+local single: { [string]: { number } } = {}
+local walls: { number } = {}
+for step = 1, Steps do
+  local clock = os.clock()
+  model:run({ ids[step] }, filled + step - 1)
+  model:read 'best'
+  table.insert(walls, os.clock() - clock)
+  gathered(model.single, single)
+end
+
+table.sort(walls)
+report('decode step', single, Steps, walls[Steps // 2 + 1] * 1000)
+
+local whole: { [string]: { number } } = {}
+local clock = os.clock()
+for repeated = 1, 4 do
+  model:run(table.move(ids, 1, positions, 1, {}), 0)
+  model:read 'best'
+  gathered(model.plans, whole)
+end
+
+report(`prompt run of {positions}`, whole, 4, (os.clock() - clock) / 4 * 1000)

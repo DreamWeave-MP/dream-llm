@@ -1,0 +1,77 @@
+--!strict
+-- How fast one matrix is multiplied by one position, by format and shape: the median of the GPU's
+-- own time for the pass, and the bytes of weights it read a second in that time. A run makes the
+-- product 64 times over, and is timed after half a second of them, so that the card is busy enough
+-- to keep its clocks up.
+--
+-- Run: jess run bench/multiply.jsl [matrices]
+local tensor = require '@jess/tensor'
+
+local Runs, Copies = 16, 64
+local Shapes = { { 2048, 2048 }, { 11008, 2048 }, { 2048, 11008 }, { 512, 2048 } }
+local Formats = { 'q4_K', 'q6_K', 'q8_0', 'q4_0', 'f16', 'f32' }
+local matrices = ...
+
+local device = jess.gpu.device { power = 'high', matrices = matrices == 'matrices' }
+assert(device.timestamps, 'the device times no passes')
+print(`adapter: {device.name} ({device.backend})`)
+local engine = tensor.engine(device)
+
+--- A buffer of `size` bytes whose every half of a word is a small number, as weights hold: what a
+--- scale reads is never a NaN or an infinity.
+local function filled(size: number): GpuBuffer
+  local bytes = buffer.create(size)
+  local seed = 12345
+  for place = 0, size - 2, 2 do
+    seed = (seed * 1103515245 + 12345) % 2 ^ 31
+    buffer.writeu16(bytes, place, 0x2000 + seed % 0x1000)
+  end
+
+  local made = device:buffer(size, 'storage')
+  made:write(0, bytes)
+  return made
+end
+
+local function median(list: { number }): number
+  table.sort(list)
+  return list[#list // 2 + 1]
+end
+
+for _, format in Formats do
+  for _, shape in Shapes do
+    local rows, columns = shape[1], shape[2]
+    local bytes = tensor.bytes(format, { rows, columns })
+    local weights = tensor.view(filled(bytes), 0, format, { rows, columns })
+    local rowsOf = tensor.view(filled(4 * columns * 4), 0, 'f32', { 4, columns })
+    local graph = engine:graph { name = `{format} {rows}x{columns}`, positions = 1, capacity = 16, timed = true }
+    local input = graph:lookup('input', rowsOf)
+    for copy = 1, Copies do
+      graph:keep(graph:multiply(`product {copy}`, input, weights))
+    end
+
+    local model = graph:compile()
+    -- A card left idle while the weights were made drops its clocks, and takes a while to raise them:
+    -- what is timed is the pass at the clocks it keeps under load.
+    local warming = os.clock()
+    while os.clock() - warming < 0.5 do
+      model:run({ 1 }, 0)
+      model:read 'product 1'
+    end
+
+    local took: { number } = {}
+    for _ = 1, Runs do
+      model:run({ 1 }, 0)
+      model:read 'product 1'
+      for _, plan in model.single do
+        for _, timing in plan:timings() or {} do
+          if string.match(timing.pass, '^product') and timing.ms then
+            table.insert(took, timing.ms)
+          end
+        end
+      end
+    end
+
+    local ms = median(took)
+    print(string.format('%-5s %5d x %-5d %8.1f us  %6.1f GB/s', format, rows, columns, ms * 1000, bytes / ms / 1e6))
+  end
+end
