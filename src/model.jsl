@@ -295,14 +295,12 @@ function model.graph(
       }
     )
 
-    local told = graph:multiply(name 'output', seen, layer.output)
-    state = graph:chain(name 'attention sum', { state, told }, { { 'add', 2 } })
+    state = graph:multiply(name 'output', seen, layer.output, state)
     local inner = graph:norm(name 'hidden norm', state, layer.hiddenNorm, config.epsilon)
     local gate = graph:multiply(name 'gate', inner, layer.gate)
     local up = graph:multiply(name 'up', inner, layer.up)
     local product = graph:chain(name 'hidden', { gate, up }, { { 'silu' }, { 'multiply', 2 } })
-    local down = graph:multiply(name 'down', product, layer.down)
-    state = graph:chain(name 'hidden sum', { state, down }, { { 'add', 2 } })
+    state = graph:multiply(name 'down', product, layer.down, state)
   end
 
   local last = graph:norm('norm', graph:last('last', state), norm, config.epsilon)
