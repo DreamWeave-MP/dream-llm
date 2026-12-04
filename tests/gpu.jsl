@@ -29,6 +29,8 @@ end
 -- A file of each test's own: the source's tests and the packed ones run at once in one folder.
 local Started = `{os.clock()}`
 local files = 0
+-- What the running case wrote, removed once it ends, whether it passed or not.
+local left: { string } = {}
 
 local function stamp(): string
   files += 1
@@ -107,6 +109,7 @@ local function written(architecture: string, change: Change?): string
 
   local bytes = fixture.gguf(keys, given, table.concat(parts))
   local path = `dream-llm-test-{stamp()}.gguf`
+  table.insert(left, path)
   local wrote, problem = fs.writeFile(path, bytes)
   assert(wrote, problem)
   return path
@@ -130,6 +133,14 @@ local function finished(generation: llm.Generation): { number }
 end
 
 suite.describe('a model on a GPU', function()
+  suite.afterEach(function()
+    for _, path in left do
+      fs.remove(path)
+    end
+
+    table.clear(left)
+  end)
+
   suite.it('decodes the same whether it reads its ids at once or goes on from them', function()
     for _, architecture in { 'llama', 'smollm3' } do
       local path = written(architecture)
@@ -149,7 +160,6 @@ suite.describe('a model on a GPU', function()
       -- And again after forgetting back to the first half.
       second:keep(11)
       expect(finished(assert(second:generate { ids = rest, most = 8 }))).toEqual(whole)
-      fs.remove(path)
     end
   end)
 
@@ -165,7 +175,6 @@ suite.describe('a model on a GPU', function()
     expect(cut.held).toEqual(table.move(ids, 1, 8, 1, {}))
     local rest = table.move(ids, 9, #ids, 1, {})
     expect(finished(assert(cut:generate { ids = rest, most = 6 }))).toEqual(expected)
-    fs.remove(path)
   end)
 
   suite.it('says why it ended', function()
@@ -193,7 +202,6 @@ suite.describe('a model on a GPU', function()
     local stopped = assert(made:generate { ids = { 1, 2, 3 }, stops = { ids[1] } })
     expect(finished(stopped)).toEqual {}
     expect(stopped.reason).toBe 'stop'
-    fs.remove(path)
   end)
 
   suite.it('cancels within a token, and goes on from what the cache holds', function()
@@ -225,7 +233,6 @@ suite.describe('a model on a GPU', function()
     expect(made.held).toEqual { 5, 6, 7, expected[1], expected[2] }
     local after = finished(assert(made:generate { ids = { expected[3] }, most = 3 }))
     expect(after).toEqual(table.move(expected, 4, 6, 1, {}))
-    fs.remove(path)
   end)
 
   suite.it('gives a seed the same text twice', function()
@@ -239,7 +246,6 @@ suite.describe('a model on a GPU', function()
     end
 
     expect(texts[2]).toBe(texts[1])
-    fs.remove(path)
   end)
 
   suite.it('loads many files at once, and refuses one that changes', function()
@@ -265,7 +271,6 @@ suite.describe('a model on a GPU', function()
     local none, why = llm.load(engine, opened, {})
     expect(none).toBe(nil)
     expect(why).toBe(`{path} changed since it was opened`)
-    fs.remove(path)
   end)
 
   suite.it('refuses a model it can\'t build', function()
@@ -273,7 +278,6 @@ suite.describe('a model on a GPU', function()
     local made, problem = llm.open(path)
     expect(made).toBe(nil)
     expect(problem).toBe(`{path}: the architecture is gemma: only llama and smollm3 are built`)
-    fs.remove(path)
     for expected, change in
       {
         ['the tokenizer has 257 tokens, and the model rows for 256'] = { words = 1 },
@@ -284,7 +288,6 @@ suite.describe('a model on a GPU', function()
       local changed = written('llama', change)
       local _, why = llm.open(changed)
       expect(string.match(why or '', expected) or why).toBe(expected)
-      fs.remove(changed)
     end
 
     local good = written 'llama'
@@ -297,7 +300,6 @@ suite.describe('a model on a GPU', function()
       expect(why).toBe(`it gives 1 to 512 candidates, not {candidates}`)
     end
 
-    fs.remove(good)
     local _, missing = llm.open 'nothing.gguf'
     expect(type(missing)).toBe 'string'
   end)
