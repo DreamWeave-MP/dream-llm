@@ -29,6 +29,9 @@ export type Options = {
   positions: number?,
   --- How many parts a run is cut into, one a `poll`: 1 by default.
   slices: number?,
+  --- How many parts a run of one position is cut into: `slices` if that is given, and otherwise 4,
+  --- what was fastest where it was measured: the GPU starts on one while the CPU makes the next.
+  stepSlices: number?,
   --- Whether its plans time each pass, for `GpuPlan:timings`, at a cost to every run.
   timed: boolean?,
   --- How many of the likeliest tokens each run gives: 64 by default.
@@ -71,6 +74,9 @@ local Most: { [string]: number } = {
 
 --- The most candidates a run gives.
 local MostCandidates = 512
+
+--- The slices of a run of one position where no `slices` is given.
+local StepSlices = 4
 
 local model = {}
 
@@ -273,6 +279,7 @@ function model.graph(
     positions = positions,
     capacity = capacity,
     slices = given.slices,
+    stepSlices = given.stepSlices or if given.slices then nil else StepSlices,
     timed = given.timed,
   }
 
