@@ -1,14 +1,14 @@
 --!strict
 -- Prompt and decode speed, and the time to the first token.
 --
--- Run: jess run --capability filesystem.read bench/speed.jsl MODEL.gguf [POSITIONS]
+-- Run: jess run --capability filesystem.read bench/speed.jsl MODEL.gguf [POSITIONS] [matrices]
 --
 -- It can't see time before a pass starts, how hot the GPU is, or who else is using it.
 local llm = require '../src'
 local tensor = require '@jess/tensor'
 
 local Prompt, Decode, Repeats = 512, 64, 3
-local path, run = ...
+local path, run, matrices = ...
 local positions = tonumber(run) or 32
 
 local function median(list: { number }): number
@@ -16,7 +16,7 @@ local function median(list: { number }): number
   return list[#list // 2 + 1]
 end
 
-local device = jess.gpu.device { power = 'high' }
+local device = jess.gpu.device { power = 'high', matrices = matrices == 'matrices' }
 print(`adapter: {device.name} ({device.backend})`)
 local engine = tensor.engine(device)
 local clock = os.clock()
