@@ -42,7 +42,7 @@ export type Options = {
   memory: number?,
   --- Whether a run of many positions may keep the sums of its largest multiplies as halves where
   --- that is the faster: true by default. Its logits then differ a little from those of float sums,
-  --- by under a tenth for SmolLM3 3B.
+  --- by up to about a half for SmolLM3 3B.
   halfSums: boolean?,
 }
 
