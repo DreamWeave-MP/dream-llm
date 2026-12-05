@@ -66,6 +66,8 @@ the model reads, and refuses them before anything is made on the GPU if they tak
 
 - The GPU finds the likeliest tokens, 64 by default and at most 512, and only they are read back. Temperature, top-k,
   top-p, and the repetition penalty work on those.
+- A prompt on a device with matrices of its own keeps the sums of its largest multiplies as halves,
+  which is faster and a little rounder: `halfSums = false` in `llm.load`'s options keeps floats.
 - A seed gives the same text on the same device.
 - `cancel` ends a generation at once. A run on its way finishes, and what it read stays in the cache:
   `session.held` is exactly the ids the cache holds, and `session:keep(count)` forgets the rest.

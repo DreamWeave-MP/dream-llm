@@ -40,6 +40,10 @@ export type Options = {
   logits: boolean?,
   --- The most bytes its weights may take on the device: 8 GiB by default.
   memory: number?,
+  --- Whether a run of many positions may keep the sums of its largest multiplies as halves where
+  --- that is the faster: true by default. Its logits then differ a little from those of float sums,
+  --- by under a tenth for SmolLM3 3B.
+  halfSums: boolean?,
 }
 
 --- The tensors of a layer, by what the graph calls them, named after `blk.<index>.`.
@@ -281,6 +285,7 @@ function model.graph(
     slices = given.slices,
     stepSlices = given.stepSlices or if given.slices then nil else StepSlices,
     timed = given.timed,
+    halfSums = given.halfSums ~= false,
   }
 
   local state = graph:lookup('embedding', embedding)
