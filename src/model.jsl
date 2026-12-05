@@ -44,6 +44,9 @@ export type Options = {
   --- that is the faster: true by default. Its logits then differ a little from those of float sums,
   --- by up to about a half for SmolLM3 3B.
   halfSums: boolean?,
+  --- Whether attention keeps its keys and values as halves where the device unpacks them: true by
+  --- default, which halves the cache's memory and what each step reads of it.
+  halfCache: boolean?,
 }
 
 --- The tensors of a layer, by what the graph calls them, named after `blk.<index>.`.
@@ -286,6 +289,7 @@ function model.graph(
     stepSlices = given.stepSlices or if given.slices then nil else StepSlices,
     timed = given.timed,
     halfSums = given.halfSums ~= false,
+    halfCache = given.halfCache ~= false,
   }
 
   local state = graph:lookup('embedding', embedding)

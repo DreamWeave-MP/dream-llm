@@ -68,6 +68,8 @@ the model reads, and refuses them before anything is made on the GPU if they tak
   top-p, and the repetition penalty work on those.
 - A prompt on a device with matrices of its own keeps the sums of its largest multiplies as halves,
   which is faster and a little rounder: `halfSums = false` in `llm.load`'s options keeps floats.
+- Attention keeps its keys and values as halves where the device unpacks them, which halves the
+  cache's memory and what each step reads of it: `halfCache = false` keeps floats.
 - A seed gives the same text on the same device.
 - `cancel` ends a generation at once. A run on its way finishes, and what it read stays in the cache:
   `session.held` is exactly the ids the cache holds, and `session:keep(count)` forgets the rest.
