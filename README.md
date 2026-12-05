@@ -72,6 +72,8 @@ the model reads, and refuses them before anything is made on the GPU if they tak
 - `cancel` ends a generation at once. A run on its way finishes, and what it read stays in the cache:
   `session.held` is exactly the ids the cache holds, and `session:keep(count)` forgets the rest.
 - A full cache ends a generation with `full`. Ids that don't fit are refused before anything runs.
-- A run that can't start, or whose scores aren't numbers, ends a generation with `failed`.
+- A run that can't start, or that scores a token as no number, ends a generation with `failed`, and
+  `poll` throws why. A sum past 65504 does that with half sums, so `halfSums = false` is the fix
+  for a model whose sums run that large.
 - A session goes with its runtime. An application that restarts makes another and gives it the ids
   again, if it kept them.

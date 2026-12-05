@@ -190,8 +190,8 @@ local function session(compiled: tensor.Model, positions: number, capacity: numb
           return false
         end
 
-        -- No score is above another that isn't a number, so there may be none.
-        local id = sampler:pick(best, seen)
+        -- There may be no candidate at all; one that is no number throws.
+        local id = attempt(sampler.pick, sampler, best, seen)
         if not id then
           fail()
           return false

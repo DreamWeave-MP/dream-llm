@@ -17,7 +17,7 @@ export type Options = {
 
 export type Sampler = {
   --- The token of `candidates`, pairs of an index and the bits of its score, `seen` before or not;
-  --- nil if none of them has a score that is a number.
+  --- nil if there are none. It throws for a score that isn't a number, which the GPU puts first.
   pick: (self: Sampler, candidates: buffer, seen: { [number]: boolean }) -> number?,
 }
 
@@ -66,7 +66,10 @@ local function sampler(options: Options?): Sampler
 
         local score = buffer.readf32(candidates, at + 4)
         if score ~= score then
-          continue
+          error(
+            `@dream-llm: the model scored token {id} as no number; with half sums, one past 65504 makes it,`
+              .. " and `halfSums = false` in `llm.load`'s options keeps floats"
+          )
         end
 
         if seen[id] then

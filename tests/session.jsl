@@ -79,11 +79,12 @@ suite.describe('sampler', function()
     end
   end)
 
-  suite.it('passes over scores that aren\'t numbers', function()
+  suite.it('throws for a score that is no number, wherever it is', function()
     local nan = 0 / 0
     local sampler = makeSampler {}
-    expect(sampler:pick(candidates { { 7, nan }, { 3, 1 }, { 2, nan }, { 5, 3 } }, {})).toBe(5)
-    expect(sampler:pick(candidates { { 7, nan }, { 2, nan } }, {})).toBe(nil)
+    expect(function() sampler:pick(candidates { { 7, nan }, { 3, 1 } }, {}) end).toThrow 'scored token 7 as no number'
+    expect(function() sampler:pick(candidates { { 3, 1 }, { 2, nan } }, {}) end).toThrow 'scored token 2 as no number'
+    expect(sampler:pick(candidates { { 0xffffffff, -1e38 } }, {})).toBe(nil)
   end)
 
   suite.it('refuses options that mean nothing', function()
@@ -125,7 +126,7 @@ local function stub(best: buffer): (tensor.Model, Told)
 end
 
 suite.describe('session', function()
-  suite.it('ends a generation whose scores are not numbers', function()
+  suite.it('ends a generation with no candidates', function()
     local session = makeSession((stub(candidates { { 0xffffffff, -1e38 } })), 4, 16)
     local ended: string?
     local generation = assert(session:generate {
@@ -140,6 +141,23 @@ suite.describe('session', function()
     expect(#session.held).toBe(0)
     expect(ended).toBe 'failed'
     expect((session:generate { ids = { 2 } }) ~= nil).toBe(true)
+  end)
+
+  suite.it('ends a generation that scores a token as no number, and says why', function()
+    local session = makeSession((stub(candidates { { 5, 0 / 0 }, { 7, 3 } })), 4, 16)
+    local ended: string?
+    local generation = assert(session:generate {
+      ids = { 1 },
+      done = function(reason) ended = reason end,
+    })
+
+    expect(function()
+      while generation:poll() do
+      end
+    end).toThrow 'scored token 5 as no number'
+    expect(generation.reason).toBe 'failed'
+    expect(ended).toBe 'failed'
+    expect(#session.held).toBe(0)
   end)
 
   suite.it('ends a generation whose run fails, and holds nothing of it', function()
