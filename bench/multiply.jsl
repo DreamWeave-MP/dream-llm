@@ -46,7 +46,7 @@ for _, format in Formats do
     local graph = engine:graph { name = `{format} {rows}x{columns}`, positions = 1, capacity = 16, timed = true }
     local input = graph:lookup('input', rowsOf)
     for copy = 1, Copies do
-      graph:keep(graph:multiply(`product {copy}`, input, weights))
+      graph:keep(graph:matmul(`product {copy}`, input, weights))
     end
 
     local model = graph:compile()

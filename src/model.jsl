@@ -296,13 +296,13 @@ function model.graph(
   for index, layer in layers do
     local function name(part: string): string return `layer {index - 1} {part}` end
 
-    local normal = graph:norm(name 'attention norm', state, layer.attentionNorm, config.epsilon)
+    local normal = graph:rmsNorm(name 'attention norm', state, layer.attentionNorm, config.epsilon)
     local turned = config.unturned == 0 or index % config.unturned ~= 0
     local seen = graph:attention(
       name 'attention',
-      graph:multiply(name 'query', normal, layer.query),
-      graph:multiply(name 'key', normal, layer.key),
-      graph:multiply(name 'value', normal, layer.value),
+      graph:matmul(name 'query', normal, layer.query),
+      graph:matmul(name 'key', normal, layer.key),
+      graph:matmul(name 'value', normal, layer.value),
       {
         heads = config.heads,
         sharing = config.heads // config.keyHeads,
@@ -311,16 +311,16 @@ function model.graph(
       }
     )
 
-    state = graph:multiply(name 'output', seen, layer.output, state)
-    local inner = graph:norm(name 'hidden norm', state, layer.hiddenNorm, config.epsilon)
-    local gate = graph:multiply(name 'gate', inner, layer.gate)
-    local up = graph:multiply(name 'up', inner, layer.up)
+    state = graph:matmul(name 'output', seen, layer.output, state)
+    local inner = graph:rmsNorm(name 'hidden norm', state, layer.hiddenNorm, config.epsilon)
+    local gate = graph:matmul(name 'gate', inner, layer.gate)
+    local up = graph:matmul(name 'up', inner, layer.up)
     local product = graph:chain(name 'hidden', { gate, up }, { { 'silu' }, { 'mul', 2 } })
-    state = graph:multiply(name 'down', product, layer.down, state)
+    state = graph:matmul(name 'down', product, layer.down, state)
   end
 
-  local last = graph:norm('norm', graph:last('last', state), norm, config.epsilon)
-  local logits = graph:multiply('logits', last, head)
+  local last = graph:rmsNorm('norm', graph:last('last', state), norm, config.epsilon)
+  local logits = graph:matmul('logits', last, head)
   graph:keep(graph:top('best', logits, candidates))
   if given.logits then
     graph:keep(logits)
