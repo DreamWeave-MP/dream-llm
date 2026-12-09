@@ -315,7 +315,7 @@ function model.graph(
     local inner = graph:norm(name 'hidden norm', state, layer.hiddenNorm, config.epsilon)
     local gate = graph:multiply(name 'gate', inner, layer.gate)
     local up = graph:multiply(name 'up', inner, layer.up)
-    local product = graph:chain(name 'hidden', { gate, up }, { { 'silu' }, { 'multiply', 2 } })
+    local product = graph:chain(name 'hidden', { gate, up }, { { 'silu' }, { 'mul', 2 } })
     state = graph:multiply(name 'down', product, layer.down, state)
   end
 
