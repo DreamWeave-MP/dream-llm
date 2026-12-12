@@ -11,10 +11,17 @@ include = ["src"]
 [dependencies]
 "org.dreamweave.dream-llm" = "0.1"
 
+[modules]
+"@dream-llm-frames/decoder" = "src/decoder.jsl"
+
+[[layer]]
+id = "dream-llm.frames"
+exports = ["@dream-llm-frames/decoder"]
+
 [managed.frames]
 module = "src/frames.jsl"
 
 [targets.frames]
 kind = "application"
 entry = "src/main.jsl"
-capabilities = ["gpu.device", "gpu.window", "filesystem.read"]
+capabilities = ["gpu.device", "gpu.window", "filesystem.read", "worker.spawn"]

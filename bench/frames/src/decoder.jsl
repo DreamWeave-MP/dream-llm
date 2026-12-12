@@ -1,0 +1,63 @@
+--!strict
+-- A worker that decodes: it is told what to open, says when it is ready, and then, told to go on,
+-- sends each piece as it is picked. It waits for the GPU where the main script would come back a
+-- frame later, and for each slice before the next, so a frame's passes get in between two.
+local llm = require '@dream-llm'
+local tensor = require '@jess/tensor'
+local worker = require '@jess/worker'
+
+export type Asked = { path: string, power: 'low' | 'high', tokens: number, slices: number }
+
+--- What it sends: `ready`, a `piece` of text, or how many it `made` in all.
+export type Sent = { ready: boolean?, piece: string?, made: number? }
+
+local going: (() -> Sent)?
+
+local function open(asked: Asked): () -> Sent
+  local device = jess.gpu.device { power = asked.power }
+  local found, problem = llm.open(asked.path)
+  local opened = assert(found, problem)
+  local loading, wrong = llm.load(tensor.engine(device), opened, { capacity = 512, slices = asked.slices })
+  local loaded = assert(loading, wrong)
+  loaded.loading:wait()
+  local session, missing = loaded.session()
+  local model = assert(session, missing).model
+  local sampler = llm.sampler()
+  -- Read back behind a slice, so that waiting for it waits for the slice.
+  local fence = device:buffer(16, 'storage')
+
+  return function()
+    local ids = opened.tokenizer:encode 'The capital of France is'
+    local seen: { [number]: boolean } = {}
+    for _, id in ids do
+      seen[id] = true
+    end
+
+    local position, made = 0, 0
+    while made < asked.tokens do
+      local finished = model:start(ids, position)
+      while not finished do
+        fence:readLater():wait()
+        finished = model:step()
+      end
+
+      position += #ids
+      local id = assert(sampler:pick(model:readLater('best'):wait(), seen))
+      seen[id] = true
+      ids = { id }
+      made += 1
+      worker.send { piece = opened.tokenizer:piece(id) }
+    end
+
+    return { made = made }
+  end
+end
+
+return function(message: Asked | 'go'): Sent
+  if message == 'go' then
+    return assert(going)()
+  end
+
+  going = open(message)
+  return { ready = true }
+end

@@ -1,7 +1,18 @@
 --!strict
 -- What the run was asked for, as the entry read it. A module's table can't change, so it is held
 -- behind it.
-export type Settings = { path: string, tokens: number, cancel: number, slices: number, power: 'low' | 'high' }
+
+--- Who decodes: the main script, a worker on the window's device, or a worker on a device of its own.
+export type Place = 'main' | 'shared' | 'own'
+
+export type Settings = {
+  path: string,
+  tokens: number,
+  cancel: number,
+  slices: number,
+  power: 'low' | 'high',
+  place: Place,
+}
 
 local held: Settings?
 

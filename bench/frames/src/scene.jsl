@@ -1,14 +1,18 @@
 --!strict
--- Run: jess package run --trusted --target frames --package . bench/frames -- MODEL.gguf TOKENS CANCEL POWER SLICES
+-- Run: jess package run --trusted --target frames --package . bench/frames -- MODEL.gguf TOKENS CANCEL POWER SLICES PLACE
 --
 -- Measures 300 frames with nothing beside them, then the frames while a model decodes TOKENS, and
 -- cancels after CANCEL of them if that is above 0. The frame a token arrives in never waits for one.
+-- PLACE says who decodes: main, this script; shared, a worker on this device; own, a worker on a
+-- device it opens itself. A worker doesn't cancel.
 local application = require '@jess/application'
+local decoder = require './decoder'
 local llm = require '@dream-llm'
 local render = require '@jess/render'
 local shader = require '@jess/shader'
 local settings = require './settings'
 local tensor = require '@jess/tensor'
+local worker = require '@jess/worker'
 
 local Steady = 300
 
@@ -56,11 +60,25 @@ return function(given: settings.Settings): (deltaSeconds: number) -> ()
     'screen'
   )
 
-  local engine = tensor.engine(device)
-  local found, problem = llm.open(path)
-  local opened = assert(found, problem)
-  local made, wrong = llm.load(engine, opened, { capacity = 512, slices = given.slices })
-  local loaded = assert(made, wrong)
+  local apart: Worker?
+  local opened: llm.Opened?
+  local loaded: llm.Loaded?
+  if given.place == 'main' then
+    local found, problem = llm.open(path)
+    opened = assert(found, problem)
+    local made, wrong = llm.load(tensor.engine(device), assert(opened), { capacity = 512, slices = given.slices })
+    loaded = assert(made, wrong)
+  else
+    local spawned = worker.spawn {
+      name = 'decoder',
+      source = "return require '@dream-llm-frames/decoder'",
+      capabilities = { 'gpu.device', 'filesystem.read' },
+      shareServices = given.place == 'shared',
+    }
+
+    spawned:send { path = path, power = given.power, tokens = tokens, slices = given.slices }
+    apart = spawned
+  end
 
   local angle = 0
   local state = 'loading'
@@ -114,17 +132,41 @@ return function(given: settings.Settings): (deltaSeconds: number) -> ()
     table.clear(works)
   end
 
+  --- What the worker sent since the last frame: whether it is ready, or has made all it was to.
+  local function hear(from: Worker): boolean
+    while true do
+      local sent: decoder.Sent? = from:receive()
+      if not sent then
+        return false
+      end
+
+      if sent.piece then
+        arrived += 1
+        table.insert(text, sent.piece)
+        continue
+      end
+
+      if sent.made then
+        local seconds = os.clock() - began
+        print(`length: {arrived} tokens in {seconds} s, {arrived / seconds} a second`)
+      end
+
+      return true
+    end
+  end
+
   local function start()
-    local ready, missing = loaded.session()
+    local words = assert(opened).tokenizer
+    local ready, missing = assert(loaded).session()
     local usable = assert(ready, missing)
     session = usable
     began = os.clock()
     generation = assert(usable:generate {
-      ids = opened.tokenizer:encode 'The capital of France is',
+      ids = words:encode 'The capital of France is',
       most = tokens,
       token = function(id)
         arrived += 1
-        table.insert(text, opened.tokenizer:piece(id))
+        table.insert(text, words:piece(id))
         if cancelAt > 0 and arrived == cancelAt and generation then
           generation:cancel()
           cancelled = os.clock()
@@ -144,7 +186,7 @@ return function(given: settings.Settings): (deltaSeconds: number) -> ()
       turning:set('angle', angle)
       turning:upload(turningBuffer)
       if state == 'loading' then
-        if loaded.loading:poll() then
+        if if apart then hear(apart) else assert(loaded).loading:poll() then
           state = 'settling'
         end
 
@@ -155,7 +197,10 @@ return function(given: settings.Settings): (deltaSeconds: number) -> ()
         settling += 1
         if settling == 60 then
           -- Compiling the plan takes a while, and isn't what is measured.
-          start()
+          if not apart then
+            start()
+          end
+
           state = 'steady'
         end
 
@@ -178,13 +223,25 @@ return function(given: settings.Settings): (deltaSeconds: number) -> ()
           report 'alone'
           state = 'decoding'
           began = os.clock()
+          if apart then
+            apart:send 'go'
+          end
         end
 
         return
       end
 
       local going = generation
-      if state == 'decoding' and going and not going:poll() then
+      local ended = false
+      if state == 'decoding' then
+        if apart then
+          ended = hear(apart)
+        elseif going then
+          ended = not going:poll()
+        end
+      end
+
+      if ended then
         report 'decoding'
         state = 'after'
       elseif state == 'after' then
@@ -192,7 +249,10 @@ return function(given: settings.Settings): (deltaSeconds: number) -> ()
         if after == 60 then
           report 'after'
           print(table.concat(text))
-          print(`held {#(assert(session).held)}, reason {if going then going.reason else nil}`)
+          if session then
+            print(`held {#session.held}, reason {if going then going.reason else nil}`)
+          end
+
           application.exit(0)
         end
       end
