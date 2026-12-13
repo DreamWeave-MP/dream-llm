@@ -36,7 +36,8 @@ export type Opened = {
   tokenizer: Tokenizer,
 }
 
---- A model on the GPU once its loading is done.
+--- A model on the GPU once its loading is done. `session` gives nil until then, and raises what a
+--- loading that failed did: what part of a file put on the GPU is no model.
 export type Loaded = { loading: Loading, session: () -> (Session?, string?) }
 
 local dreamLlm = {}
@@ -108,6 +109,10 @@ function dreamLlm.load(engine: tensor.Engine, opened: Opened, options: Options?)
   local capacity = math.min(given.capacity or 2048, opened.config.context)
   local positions = math.min(given.positions or 32, capacity)
   local function session(): (Session?, string?)
+    if not loading:poll() then
+      return nil, `{opened.path} is still loading`
+    end
+
     local graph, missing = model.graph(engine, opened.config, loading.tensors, given)
     if not graph then
       return nil, missing

@@ -292,6 +292,16 @@ suite.describe('a model on a GPU', function()
 
     local good = written 'llama'
     local opened = assert(llm.open(good))
+
+    -- Another file in its place once its loads have begun: they finish, of what is no longer the model.
+    local replaced = written 'llama'
+    local beginning = assert(llm.load(engine, assert(llm.open(replaced)), {}))
+    local bytes = assert((fs.readFileString(replaced)))
+    local wrote, unwritten = fs.writeFile(replaced, bytes, { atomic = true })
+    assert(wrote, unwritten)
+    expect(function() beginning.loading:wait() end).toThrow 'changed while it was loading'
+    expect(function() beginning.session() end).toThrow 'changed while it was loading'
+
     for _, candidates in { 0, 1.5 } do
       local loaded = assert(llm.load(engine, opened, { candidates = candidates }))
       loaded.loading:wait()
