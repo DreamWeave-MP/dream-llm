@@ -4,7 +4,8 @@
 -- Measures 300 frames with nothing beside them, then the frames while a model decodes TOKENS, and
 -- cancels after CANCEL of them if that is above 0. The frame a token arrives in never waits for one.
 -- PLACE says who decodes: main, this script; shared, a worker on this device; own, a worker on a
--- device it opens itself. A worker doesn't cancel.
+-- device it opens itself; compiling, a worker that compiles TOKENS pipelines on this device and runs
+-- no model. A worker doesn't cancel. Every frame asks the device for its pipeline again.
 local application = require '@jess/application'
 local decoder = require './decoder'
 local llm = require '@dream-llm'
@@ -73,10 +74,17 @@ return function(given: settings.Settings): (deltaSeconds: number) -> ()
       name = 'decoder',
       source = "return require '@dream-llm-frames/decoder'",
       capabilities = { 'gpu.device', 'filesystem.read' },
-      shareServices = given.place == 'shared',
+      shareServices = given.place ~= 'own',
     }
 
-    spawned:send { path = path, power = given.power, tokens = tokens, slices = given.slices }
+    spawned:send {
+      path = path,
+      power = given.power,
+      tokens = tokens,
+      slices = given.slices,
+      compiling = given.place == 'compiling',
+    }
+
     apart = spawned
   end
 
@@ -185,6 +193,7 @@ return function(given: settings.Settings): (deltaSeconds: number) -> ()
       angle += deltaSeconds
       turning:set('angle', angle)
       turning:upload(turningBuffer)
+      assert(device:pipeline(program, { colors = { format } }))
       if state == 'loading' then
         if if apart then hear(apart) else assert(loaded).loading:poll() then
           state = 'settling'

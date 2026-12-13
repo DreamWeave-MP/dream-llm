@@ -6,7 +6,14 @@ local llm = require '@dream-llm'
 local tensor = require '@jess/tensor'
 local worker = require '@jess/worker'
 
-export type Asked = { path: string, power: 'low' | 'high', tokens: number, slices: number }
+--- With `compiling`, it decodes nothing and compiles that many pipelines nobody has instead.
+export type Asked = {
+  path: string,
+  power: 'low' | 'high',
+  tokens: number,
+  slices: number,
+  compiling: boolean,
+}
 
 --- What it sends: `ready`, a `piece` of text, or how many it `made` in all.
 export type Sent = { ready: boolean?, piece: string?, made: number? }
@@ -15,6 +22,18 @@ local going: (() -> Sent)?
 
 local function open(asked: Asked): () -> Sent
   local device = jess.gpu.device { power = asked.power }
+  if asked.compiling then
+    local engine = tensor.engine(device)
+    return function()
+      for number = 1, asked.tokens do
+        engine:pipeline(tensor.kernels.rotate { heads = number, dimensions = 64, halves = false })
+        worker.send { piece = '.' }
+      end
+
+      return { made = asked.tokens }
+    end
+  end
+
   local found, problem = llm.open(asked.path)
   local opened = assert(found, problem)
   local loading, wrong = llm.load(tensor.engine(device), opened, { capacity = 512, slices = asked.slices })

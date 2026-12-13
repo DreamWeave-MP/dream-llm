@@ -3,7 +3,8 @@
 -- behind it.
 
 --- Who decodes: the main script, a worker on the window's device, or a worker on a device of its own.
-export type Place = 'main' | 'shared' | 'own'
+--- Or nobody, while a worker compiles pipelines on the window's device.
+export type Place = 'main' | 'shared' | 'own' | 'compiling'
 
 export type Settings = {
   path: string,

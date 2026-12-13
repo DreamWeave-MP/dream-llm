@@ -8,5 +8,5 @@ settings.set {
   cancel = tonumber(cancel) or 0,
   slices = tonumber(slices) or 1,
   power = if power == 'low' then 'low' else 'high',
-  place = if place == 'shared' or place == 'own' then place else 'main',
+  place = if place == 'shared' or place == 'own' or place == 'compiling' then place else 'main',
 }
